@@ -17,19 +17,19 @@ ON CONFLICT (lower(name)) DO NOTHING;
 -- BookOrbit stores an unset destination as two empty strings. Never guess when
 -- a folder is missing (first setup) or belongs to more than one library.
 WITH roots(medium, path) AS (
-    VALUES ('ebook', :'library' || '/books'), ('audiobook', :'library' || '/audiobooks')
+    VALUES ('ebook', :'books'), ('audiobook', :'audiobooks')
 ), destinations AS (
     SELECT medium,
            CASE WHEN count(f.id) = 1 THEN min(f.library_id)::text ELSE '' END AS library_id,
            CASE WHEN count(f.id) = 1 THEN min(f.id)::text ELSE '' END AS folder_id
     FROM roots LEFT JOIN library_folders f ON f.path = roots.path
-    WHERE :'library' <> ''
+    WHERE roots.path <> '' -- Leave unconfigured media under UI control.
     GROUP BY medium
 ), librivox AS (
     -- An empty indexerIds array means *all* sources. Omit the tier instead.
     SELECT jsonb_agg(id ORDER BY id) AS ids
     FROM request_indexers WHERE adapter_type = 'librivox' AND enabled
-      AND :'sources'::jsonb ? 'librivox'
+      AND :'librivoxTier'::boolean AND :'sources'::jsonb ? 'librivox'
 ), desired AS (
     SELECT key, CASE
         WHEN key = 'book_request_release_profile_audiobook' AND ids IS NOT NULL THEN

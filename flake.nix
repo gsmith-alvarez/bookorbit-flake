@@ -9,17 +9,28 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (import ./pkgs { inherit pkgs; }) bookorbit plugins;
-      tools = import ./scripts { inherit pkgs; };
-    in
-    {
-      nixosModules.default = import ./modules;
-      packages.${system} = {
+      outputs = {
         inherit bookorbit;
-        default = bookorbit;
         bookorbit-library = tools.library;
         bookorbit-downloads = tools.downloads;
       }
       // plugins;
+      tools = import ./scripts { inherit pkgs; };
+    in
+    {
+      nixosModules.default = import ./modules { inherit bookorbit plugins; };
+      nixosModules.cache = {
+        nix.settings = {
+          extra-substituters = [
+            "https://github.com/gsmith-alvarez/bookorbit-flake/releases/download/nix-cache"
+          ];
+          extra-trusted-public-keys = [ (nixpkgs.lib.trim (builtins.readFile ./cache-public-key)) ];
+        };
+      };
+      packages.${system} = outputs // {
+        default = bookorbit;
+        cache = pkgs.linkFarm "bookorbit-cache" outputs;
+      };
       checks.${system} = {
         integration = import ./tests { inherit pkgs bookorbit plugins; };
         module =
@@ -27,16 +38,45 @@
             host = nixpkgs.lib.nixosSystem {
               modules = [
                 self.nixosModules.default
+                self.nixosModules.cache
                 {
                   nixpkgs.hostPlatform = system;
+                  # SABnzbd uses unrar. This exception is local to the test host.
+                  nixpkgs.config.allowUnfreePredicate = p: nixpkgs.lib.getName p == "unrar";
                   system.stateVersion = "26.05";
-                  services.bookorbit = {
-                    enable = true;
-                    libraryRoot = "/srv/books";
-                    environmentFile = "/run/bookorbit.env";
-                    plugins = builtins.mapAttrs (_: _: { enable = true; }) plugins;
-                    automation.enable = true;
-                    readAloud.enable = true;
+                  services = {
+                    bookorbit = {
+                      enable = true;
+                      libraryRoot = "/srv/books";
+                      generateSecrets = true;
+                      plugins = builtins.mapAttrs (_: _: { enable = true; }) plugins;
+                      automation.enable = true;
+                      integrations.qbittorrent = {
+                        enable = true;
+                        directory = "/srv/torrents/books";
+                      };
+                      integrations.sabnzbd = {
+                        enable = true;
+                        directory = "/srv/usenet/books";
+                      };
+                      connections = {
+                        apiKeyFile = "/run/keys/bookorbit";
+                        clients.news = {
+                          adapterType = "sabnzbd";
+                          baseUrl = "http://127.0.0.1:8080";
+                          passwordFile = "/run/keys/sab";
+                          pathMappings = [
+                            {
+                              remotePath = "/books";
+                              localPath = "/srv/usenet/books";
+                            }
+                          ];
+                        };
+                      };
+                      readAloud.enable = true;
+                    };
+                    qbittorrent.enable = true;
+                    sabnzbd.enable = true;
                   };
                 }
               ];
@@ -50,6 +90,10 @@
               "bookorbit-gutenberg.service"
               "bookorbit-gutenberg.timer"
               "bookorbit-read-aloud-worker.service"
+              "bookorbit-bootstrap.service"
+              "bookorbit-connections.service"
+              "qbittorrent.service"
+              "sabnzbd.service"
             ] (name: units.${name}.unit)
           );
         tools =

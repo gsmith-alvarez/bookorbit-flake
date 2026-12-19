@@ -19,20 +19,20 @@ def update(path, configure):
             Path(temp.name).replace(path)
 
 
-def qbittorrent(directory, destination):
+def qbittorrent(directory, destination, category="bookorbit"):
     def categories(data):
-        data["bookorbit"] = {**data.get("bookorbit", {}), "save_path": str(destination)}
+        data[category] = {**data.get(category, {}), "save_path": str(destination)}
 
     destination.mkdir(parents=True, exist_ok=True)
     update(directory / "categories.json", categories)
 
 
-def shelfmark(directory, url, library):
+def shelfmark(directory, url, dock, audiobooks):
     def downloads(data):
         if not data.get("DESTINATION"):
-            data["DESTINATION"] = str(library / "book-dock")
+            data["DESTINATION"] = str(dock)
         if not data.get("DESTINATION_AUDIOBOOK"):
-            data["DESTINATION_AUDIOBOOK"] = str(library / "audiobooks")
+            data["DESTINATION_AUDIOBOOK"] = str(audiobooks)
             if data.get("FILE_ORGANIZATION_AUDIOBOOK") in (None, "", "rename"):
                 data["FILE_ORGANIZATION_AUDIOBOOK"] = "organize"
             data.setdefault("TEMPLATE_AUDIOBOOK_ORGANIZE", "{Author}/{Title}/{Title}")
@@ -48,8 +48,11 @@ def shelfmark(directory, url, library):
 if __name__ == "__main__":
     client, directory, *args = sys.argv[1:]
     if client == "qbittorrent":
-        qbittorrent(Path(directory), Path(args[0]))
+        qbittorrent(Path(directory), Path(args[0]), *args[1:])
     elif client == "shelfmark":
-        shelfmark(Path(directory), args[0], Path(args[1]))
+        root = Path(args[1])
+        shelfmark(Path(directory), args[0], root / "book-dock", root / "audiobooks")
+    elif client == "shelfmark-paths":
+        shelfmark(Path(directory), *args)
     else:
         sys.exit(f"Unknown download client: {client}")

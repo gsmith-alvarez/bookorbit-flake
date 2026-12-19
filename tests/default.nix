@@ -19,6 +19,8 @@ pkgs.runCommand "bookorbit-integration"
     ];
   }
   ''
+    PYTHONPATH=${../scripts} ${pkgs.python3}/bin/python3 ${./check-library.py}
+
     export APP_DATA_PATH="$TMPDIR/data"
     ${installPlugins}
     cd ${bookorbit}/lib/bookorbit
@@ -54,10 +56,26 @@ pkgs.runCommand "bookorbit-integration"
     export DATABASE_URL="postgresql:///bookorbit?user=bookorbit&host=$PGHOST"
     ${bookorbit}/bin/bookorbit-migrate
     psql -X -v ON_ERROR_STOP=1 -U bookorbit -d bookorbit \
-      --set=library=/example \
+      --set=books="/media/My Books" --set=audiobooks="/mnt/Spoken Word" \
+      --set=librivoxTier=false \
       --set=settings='{"book_request_release_profile_audiobook":[]}' \
       --set=sources='["librivox","libgen"]' \
       --set=automation=${../scripts/automation.sql} \
       --file=${./check-automation.sql}
+
+    export HOST=127.0.0.1 PORT=16061 APP_URL=http://127.0.0.1:16061
+    export LIBRARY_BROWSE_ROOT="$TMPDIR/library" BOOK_DOCK_PATH="$TMPDIR/library/dock"
+    export CREDENTIALS_DIRECTORY="$TMPDIR/credentials" HOME="$TMPDIR"
+    mkdir -p "$BOOK_DOCK_PATH" "$CREDENTIALS_DIRECTORY"
+    for key in JWT_SECRET SETUP_BOOTSTRAP_TOKEN MIGRATION_ENCRYPTION_KEY EMAIL_ENCRYPTION_KEY BOOK_REQUEST_ENCRYPTION_KEY; do
+      export "$key=$(${pkgs.openssl}/bin/openssl rand -hex 32)"
+    done
+    ${bookorbit}/bin/bookorbit >"$TMPDIR/server.log" 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || :; wait "$pid" || :; pg_ctl -w -m fast stop' EXIT
+    ${pkgs.curl}/bin/curl -fsS --retry 25 --retry-delay 1 --retry-connrefused "$APP_URL/api/v1/health" >/dev/null 2>&1 || {
+      tail -20 "$TMPDIR/server.log"; exit 1;
+    }
+    ${pkgs.python3}/bin/python3 ${./check-clients.py} ${../scripts/connections.py}
     touch "$out"
   ''
