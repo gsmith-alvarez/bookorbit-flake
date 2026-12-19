@@ -1,73 +1,162 @@
-# bookorbit-flake
+# BookOrbit for NixOS
 
-An independent extension to the native NixOS [BookOrbit](https://github.com/bookorbit/bookorbit) service. It supplies a pinned server, five optional request indexers, local Gutenberg search, a read-aloud worker and library tools. Tested on `x86_64-linux` with the [locked Nixpkgs](flake.lock). No container, public endpoint or separate BookOrbit fork is required.
+[![CI](https://github.com/gsmith-alvarez/bookorbit-flake/actions/workflows/ci.yml/badge.svg)](https://github.com/gsmith-alvarez/bookorbit-flake/actions/workflows/ci.yml)
 
-## Install
+Use [BookOrbit](https://github.com/bookorbit/bookorbit) with the storage, download clients and proxy you already run. Declare which plugins load, where downloads land, and how requests are filed. Rebuilding does not require reinstalling plugins in the UI.
 
-Add the input to your system flake:
+**Do you need this?** For just the server, use [NixOS's native service](https://github.com/NixOS/nixpkgs/blob/master/nixos/modules/services/web-apps/bookorbit.nix). This flake extends that service with pinned indexers, offline Gutenberg search, optional client provisioning, request policy, a read-aloud worker and signed substitutes. No Nixarr, container, public endpoint or particular storage layout required. It does not install download clients, expose ports, move media or configure a proxy for you.
+
+## First install
+
+Tested on `x86_64-linux`. Use a recent NixOS with the native `services.bookorbit` module. Add this input alongside `nixpkgs` in your system flake:
 
 ```nix
-inputs.bookorbit = {
-  url = "github:gsmith-alvarez/bookorbit-flake";
-  inputs.nixpkgs.follows = "nixpkgs";
-};
+inputs.bookorbit.url = "github:gsmith-alvarez/bookorbit-flake";
 ```
 
-Include `inputs.bookorbit.nixosModules.default` in `nixpkgs.lib.nixosSystem`'s `modules` list alongside your host module. Your Nixpkgs must include the native `services.bookorbit` module and the toolchain used by the [package](pkgs/default.nix). Example host configuration:
+Add `inputs.bookorbit.nixosModules.default` to your host's `nixpkgs.lib.nixosSystem` modules. Keep the flake's own Nixpkgs pin for binary compatibility; your OS can use a different revision. In your host configuration:
 
 ```nix
 services.bookorbit = {
   enable = true;
-  environmentFile = "/run/secrets/bookorbit.env";
+  generateSecrets = true; # new installations only
   libraryRoot = "/srv/library";
-  environment = {
-    HOST = "127.0.0.1";
-    PORT = 3000;
-    APP_URL = "http://127.0.0.1:3000";
-    LIBRARY_BROWSE_ROOT = "/srv/library";
-    BOOK_DOCK_PATH = "/srv/library/book-dock";
+  plugins.librivox.enable = true;
+  plugins.project-gutenberg.enable = true;
+};
+```
+
+1. Make `/srv/library/{books,audiobooks,book-dock}` accessible to the service account (`bookorbit` by default). Grant write access where you want downloads filed. For shared storage, set `services.bookorbit.group` to an existing group and check mount ordering and permissions. No recursive ownership changes are made.
+2. Build and activate your system. Native PostgreSQL is the default. Open `http://127.0.0.1:3000` on the host or through an SSH tunnel. For setup, read **only** `SETUP_BOOTSTRAP_TOKEN` from `/var/lib/bookorbit-secrets/server.env` as root. Back up that file, the database, library and application data together.
+3. Run `bookorbit-library libraries --dry-run` on the host, then omit `--dry-run` to register watched folders and start scanning. Log in when prompted. Existing folders are not moved. If using automatic destinations, restart BookOrbit after registration.
+
+**Existing installation:** do not generate new keys. Set `environmentFile = "/run/secrets/bookorbit.env";` instead, using your existing persistent `JWT_SECRET`, `SETUP_BOOTSTRAP_TOKEN`, `MIGRATION_ENCRYPTION_KEY`, `EMAIL_ENCRYPTION_KEY`, `BOOK_REQUEST_ENCRYPTION_KEY` and, for the worker, `READ_ALOUD_WORKER_TOKEN`. Use a quoted path, never a Nix file literal or plaintext values in your flake. Back up before migration. Reverting a system generation does not undo SQL migrations.
+
+## Use your own layout
+
+These examples extend `services.bookorbit`. Omit any feature you don't need.
+
+```nix
+services.bookorbit = {
+  paths = {
+    books = "/mnt/library/EPUB";
+    audiobooks = "/mnt/audio/Spoken Word";
+    dock = "/mnt/incoming/review";
   };
-  plugins = {
-    librivox.enable = true;
-    project-gutenberg.enable = true;
-    standard-ebooks.enable = true;
+  environment = {
+    PORT = 6061;
+    APP_URL = "https://books.example.org";
+    TRUST_PROXY = "loopback"; # only for a trusted proxy on this host
+    LIBRARY_BROWSE_ROOT = "/mnt";
+  };
+  readAloud.enable = true;
+};
+```
+
+`libraryRoot` supplies defaults for `paths.books`, `paths.audiobooks`, `paths.dock` and `LIBRARY_BROWSE_ROOT`. Override one path or set it to `null` to leave it unmanaged. Without `libraryRoot`, set only the paths you use. Set `LIBRARY_BROWSE_ROOT` to the smallest common parent the UI may browse. A custom `environment.APP_DATA_PATH` must be writable before migration. The server listens on loopback by default; keep it there for the local client provisioner. Set `environment.HOST` explicitly for direct network access and manage your firewall separately.
+
+For an external PostgreSQL database set `createDatabaseLocally = false`, supply `DATABASE_URL` in the runtime environment file and provision `vector`, `unaccent`, `pg_trgm` and `uuid-ossp` before migration. With external PostgreSQL or a custom user the module defaults to manual source registration. Leave SQL automation off. The download-client API integration still works.
+
+## Connect download clients
+
+There are two independent sides. **`connections`** writes to BookOrbit through its API, including for remote clients. **`integrations`** configures categories on optional local NixOS services. Neither is required to use the other. Skip both to manage clients in the UI.
+
+### BookOrbit side
+
+After the first login, create a dedicated **Read and write** key with **Manage app settings** under Settings → You → API keys. Store it in a root-readable runtime file. Store each client password or API key in its own single-line file. These are different credentials. Systemd delivers them with `LoadCredential`; the flake contains only paths.
+
+```nix
+services.bookorbit.connections = {
+  apiKeyFile = "/run/keys/bookorbit-provisioner";
+  clients = {
+    qBittorrent = {
+      adapterType = "qbittorrent";
+      baseUrl = "http://127.0.0.1:8080";
+      username = "reader";
+      passwordFile = "/run/keys/qbittorrent";
+      allowPrivateAddress = true;
+      pathMappings = [ { remotePath = "/srv/downloads/torrents/bookorbit"; } ];
+    };
+    SABnzbd = {
+      adapterType = "sabnzbd";
+      baseUrl = "https://news.example.org";
+      passwordFile = "/run/keys/sabnzbd-api-key";
+      pathMappings = [ {
+        remotePath = "/downloads/complete/bookorbit";
+        localPath = "/mnt/news/bookorbit";
+      } ];
+    };
   };
 };
 ```
 
-Before activation, provision the runtime environment file outside the Nix store. On a **new** install, generate independent persistent random values for `JWT_SECRET`, `SETUP_BOOTSTRAP_TOKEN`, `MIGRATION_ENCRYPTION_KEY`, `EMAIL_ENCRYPTION_KEY` and `BOOK_REQUEST_ENCRYPTION_KEY` (for example, 32 random bytes encoded as hex per key). Keep the file root-only. On an existing server, **reuse your keys** and back up PostgreSQL and application data before upgrading. Nix generation rollback does not reverse database migrations.
+`remotePath` is what the client reports after completion. `localPath` is where **the same files** are visible to BookOrbit; it defaults to `remotePath`. A mapping is an import allowlist, not a mount. Map completed category folders, not the entire filesystem. Set `allowPrivateAddress` for loopback or LAN clients. Use TLS across hosts.
 
-Create `books`, `audiobooks` and `book-dock` under the library root with access for the service user. If overriding `environment.APP_DATA_PATH`, prepare a writable directory before the migration and worker units start. Configure your own TLS proxy, storage, backups and download clients. After activation, open your configured URL and use the bootstrap token for initial setup.
+- Supported `adapterType` values: `qbittorrent`, `transmission`, `deluge`, `rtorrent`, `nzbget`, `sabnzbd`, `torbox`. TorBox can stage its own files.
+- Defaults: `category = "bookorbit"`, `enabled = true`, `priority = 1` (1–100), `useHardlinks = true`, `removeCompletedDownloads = false`, `allowPrivateAddress = false`. Shared filesystems allow hardlinks; otherwise allow space for copies.
+- Display names identify managed rows. Removing a declaration stops management, **not** the client. Changing a name creates a different row. Omit `passwordFile` to preserve a saved credential; supply it when changing a credentialed endpoint. Restart `bookorbit-connections.service` after rotating keys. Check `journalctl -u bookorbit-connections.service` and use the UI's client test for connectivity.
 
-## Indexers
+### Local client side
 
-Every source is opt-in via `services.bookorbit.plugins.<name>.enable`. Only enable sources you trust and use them for material you are entitled to obtain. Plugins run **inside BookOrbit**, with its access to files and credentials.
+With the corresponding native services already enabled (including via Nixarr):
 
-| Name | Source and delivery |
+```nix
+services.bookorbit.integrations = {
+  qbittorrent = {
+    enable = true;
+    directory = "/srv/downloads/torrents/bookorbit";
+  };
+  sabnzbd = {
+    enable = true;
+    directory = "/srv/downloads/usenet/bookorbit";
+  };
+};
+```
+
+Both use `category = "bookorbit"` by default. Match this to the BookOrbit side. Prepare writable directories and shared access first. qBittorrent merges `categories.json` before startup; override `configDirectory` for a custom profile. SABnzbd repairs and unpacks before import. Don't declare the same category twice. For an existing local `shelfmark.service`, set `integrations.shelfmark.enable` and `integrations.shelfmark.configDirectory` to seed missing dock, audiobook and URL settings without replacing existing choices.
+
+## Indexers and request policy
+
+Each `plugins.<slug>.enable` defaults to false. Plugins execute **inside the server** with its filesystem and credential access. Review code and use only sources you are entitled to access.
+
+| Slug | Source |
 | --- | --- |
-| `librivox` | [LibriVox](https://github.com/orbit-plugins/bookorbit-open-plugins), public-domain audio |
-| `project-gutenberg` | Local full-text search of the [Gutenberg catalogue](https://www.gutenberg.org/ebooks/offline_catalogs.html); selected EPUBs come from the mirror |
-| `standard-ebooks` | [Standard Ebooks](https://github.com/norbsmaq/bookorbit-standard-ebooks), EPUB preferred; optional Patrons Circle feed |
-| `audiobookbay` | [AudiobookBay](https://github.com/MichelfrancisBustillos/bookorbit-audiobookbay), audiobook magnets; requires a torrent client |
-| `libgen` | [Library Genesis](https://github.com/orbit-plugins/bookorbit-plugins-extra), EPUB, PDF and AZW3 direct files |
+| `librivox` | [LibriVox](https://github.com/orbit-plugins/bookorbit-open-plugins) public-domain audio |
+| `project-gutenberg` | Local search of the [offline catalogue](https://www.gutenberg.org/ebooks/offline_catalogs.html); selected EPUBs download from the mirror |
+| `standard-ebooks` | [Standard Ebooks](https://github.com/norbsmaq/bookorbit-standard-ebooks), optional Patrons Circle feed |
+| `audiobookbay` | [AudiobookBay](https://github.com/MichelfrancisBustillos/bookorbit-audiobookbay), requires a torrent client |
+| `libgen` | [Library Genesis](https://github.com/orbit-plugins/bookorbit-plugins-extra), EPUB, PDF and AZW3 |
 
-Code is mounted read-only. Update through Nix rather than the in-app updater. On startup, missing sources are registered in the native local PostgreSQL database. Names, URLs, credentials and disabled flags on existing rows are preserved. Disable a source in Requests before removing its plugin; removing code does not delete database records. For a remote database or custom database user set `registerSources = false`, leave automation off and configure sources in Requests manually.
+`registerSources` seeds missing bundled sources in native local PostgreSQL. UI edits and disabled flags survive restarts. Disable a source in Requests before removing its code. To bring your own pinned plugin, set `extraIndexers.<slug>` to a derivation containing `index.mjs` at its root and register it manually. Code mounts are read-only. The Gutenberg timer checks daily for a weekly refresh; the first sync must finish before searching. See `journalctl -u bookorbit-gutenberg.service`.
 
-The Gutenberg timer checks after activation and daily thereafter. It replaces the catalogue weekly only after a successful rebuild. Check `journalctl -u bookorbit-gutenberg.service` for the indexed count. Searches require the first sync but no subsequent network access. Transfers still require the mirror.
+```nix
+services.bookorbit.automation = {
+  enable = true;
+  settings = {
+    book_request_auto_grab_enabled = true;
+    book_request_auto_grab_min_score = 85;
+  };
+};
+```
 
-## Optional services and tools
+Automation is off by default. It reapplies configured `book_request_*` settings and resolves managed destinations from registered paths at startup. Missing or ambiguous paths clear only their managed destination. `settings` overrides `settingsFile` (non-secret JSON). Set `librivoxTier = true` to append a final English 64 kbps MP3 tier to a managed audiobook profile for enabled LibriVox sources. This is opt-in for installations upgrading from earlier versions.
 
-- `services.bookorbit.readAloud.enable = true` starts the loopback alignment worker (`readAloud.port`, default `8787`). Set `libraryRoot` and provide `READ_ALOUD_WORKER_TOKEN` in the runtime environment file shared with the server.
-- `services.bookorbit.automation.enable = true` resolves request destinations from registered `books` and `audiobooks` folders under `libraryRoot`. Missing or ambiguous folders clear that destination. Set `automation.settingsFile` to a non-secret JSON object of request settings, for example `{"book_request_auto_grab_enabled":false}`. Managed values are reapplied on restart. A managed audiobook profile gets a final English 64 kbps MP3 tier restricted to enabled LibriVox sources when registered by this module.
-- `bookorbit-library libraries --dry-run` previews registration of the two watched folders. Remove `--dry-run` to register. Set `subjectsFile` to a JSON object such as `{"History":"History"}` for `bookorbit-library scopes` (shared Smart Scopes) or `bookorbit-library collections` (private static collections). Use `--dry-run` first. The CLI prompts for your local administrator login. Without the module, supply `--root`, `--port` and, for subject commands, `--subjects`.
-- `nix build .#bookorbit-downloads` provides `bookorbit-downloads qbittorrent PROFILE_DIRECTORY DESTINATION` and `bookorbit-downloads shelfmark CONFIG_DIRECTORY BOOKORBIT_URL LIBRARY_ROOT`. Run as the respective service user **before** that client starts. The module exposes the package as `services.bookorbit.downloadsPackage`; it does not change clients on its own.
+`readAloud.enable` starts the local alignment worker on `readAloud.port` (8787). To create subject-based shelves set `subjectsFile` to JSON such as `{"History":"History"}` and use `bookorbit-library scopes --dry-run` for shared Smart Scopes or `bookorbit-library collections --dry-run` for private static collections. Standalone: `nix run .#bookorbit-library -- libraries --books /srv/ebooks --url https://books.example.org --dry-run`.
 
-## Updates and testing
+## Signed binaries and updates
 
-The [pins](pkgs/pins.json) record BookOrbit and external plugin versions. Daily and manual GitHub Actions check upstream releases and propose tested changes by pull request, never by automatic merge or deployment. Fork maintainers must allow Actions to create pull requests. Review upstream code and release notes, especially migrations. Run `python3 scripts/update.py` to refresh pins locally and `nix flake check --print-build-logs` to build the units, run plugin fixtures and exercise the loader and migrations with temporary PostgreSQL.
+The small optional module `inputs.bookorbit.nixosModules.cache` adds [the GitHub Releases cache](https://github.com/gsmith-alvarez/bookorbit-flake/releases/tag/nix-cache) and its [public key](cache-public-key) to Nix. **Only import it if you trust this publisher for store paths system-wide.** For the first build, configure and activate the cache before enabling BookOrbit, or use this one-command alternative as a trusted Nix user:
 
-In the **consuming** flake, run `nix flake update bookorbit`, review the lockfile and build your system before activating. This updates the dependency, not your running server.
+```sh
+nix build github:gsmith-alvarez/bookorbit-flake#bookorbit \
+  --extra-substituters https://github.com/gsmith-alvarez/bookorbit-flake/releases/download/nix-cache \
+  --extra-trusted-public-keys 'bookorbit-flake-1:5DZ3YIQIUl893PgY4RM6B88bBdHPMulfFNuRmk4PnZ4='
+```
 
-## License
+Keep `cache.nixos.org` enabled for standard dependencies. GitHub hosts the remaining runtime paths for `x86_64-linux`, not whole NixOS systems. Custom `package` overrides or following a different Nixpkgs revision can change store paths and require local builds.
 
-[MIT](LICENSE) applies to original code in this repository. BookOrbit, Nixpkgs and third-party plugins are fetched separately and retain their own licenses.
+Daily hosted checks refresh the [pinned server and plugins](pkgs/pins.json), Nixpkgs lock and transitional build recipe. Dependabot handles GitHub Actions. Changed pins must pass `nix flake check` and `nix build --no-link .#cache` before a review PR opens. Tests use disposable PostgreSQL and BookOrbit instances. A failure opens or comments on a tracking issue mentioning the owner. GitHub notification preferences control email delivery. No automatic merge or deployment.
+
+After review, CI rebuilds on `main`, signs and publishes substitutes and verifies the public downloads. The private signing key lives in the main-only `binary-cache` Actions environment. Pull requests cannot publish. Forks run checks only. To test dependency discovery locally use `python3 scripts/update.py` in a clean checkout; it edits the lock and pins. Consumers update with `nix flake update bookorbit` and rebuild after reviewing the diff.
+
+[MIT](LICENSE) covers original code here. BookOrbit, Nixpkgs and external plugins retain their own licenses.

@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -10,10 +11,35 @@ permissions:
 
 jobs:
   check:
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main' || github.repository != 'gsmith-alvarez/bookorbit-flake'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - run: nix flake check --print-build-logs
+      - run: nix flake check --no-write-lock-file --print-build-logs
+      - run: nix build --no-link .#cache
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'gsmith-alvarez/bookorbit-flake'
+    runs-on: ubuntu-latest
+    environment: binary-cache
+    concurrency: binary-cache
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix flake check --no-write-lock-file --print-build-logs
+      - id: build
+        run: |
+          root=$(nix build --no-link --print-out-paths .#cache)
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+      - name: Publish and verify signed substitutes
+        env:
+          NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-cache.sh "${{ steps.build.outputs.root }}"

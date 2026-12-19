@@ -1,0 +1,33 @@
+name: Report failure
+
+on:
+  workflow_run:
+    workflows: [CI, Update upstream pins]
+    types: [completed]
+
+permissions:
+  issues: write
+
+# Do not check out code, read artifacts or interpolate PR data into commands.
+jobs:
+  notify:
+    if: contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    concurrency: failure-${{ github.event.workflow_run.workflow_id }}
+    steps:
+      - name: Mention repository owner on the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          NAME: ${{ github.event.workflow_run.name }}
+        run: |
+          title="Build failure: $NAME"
+          body="@$OWNER [$NAME run $RUN_ID]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$RUN_ID) failed. Check the linked logs before updating."
+          issue=$(gh issue list --state open --author 'app/github-actions' --json number,title | jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
