@@ -3,6 +3,7 @@ INSERT INTO request_indexers (name, adapter_type, base_url, enabled, settings)
 SELECT name, adapter_type, base_url, true, settings
 FROM (VALUES
     ('LibriVox', 'librivox', 'https://librivox.org', NULL),
+    ('Soulseek (slskd)', 'soulseek', 'https://github.com/slskd/slskd', NULL),
     ('Project Gutenberg', 'project-gutenberg', 'https://gutenberg.pglaf.org/cache/epub', NULL),
     ('Standard Ebooks', 'standard-ebooks', 'https://standardebooks.org', NULL),
     ('AudiobookBay', 'audiobookbay', 'https://audiobookbay.lu', NULL),

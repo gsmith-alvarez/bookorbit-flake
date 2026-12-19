@@ -1,0 +1,310 @@
+--- a/server/src/modules/book-request/fulfillment/request-automation.service.ts
++++ b/server/src/modules/book-request/fulfillment/request-automation.service.ts
+@@ -279,7 +279,7 @@
+       return;
+     }
+ 
+-    const pick = await this.pickReleases(request, settings).catch((error: unknown) => {
++    const pick = await this.pickReleases(request, settings, trigger === 'retry').catch((error: unknown) => {
+       const message = error instanceof Error ? error.message : String(error);
+       this.logger.warn(
+         `[book_request.auto_grab] [fail] requestId=${requestId} trigger=${trigger} error="${sanitizeLogValue(message)}" - release search failed`,
+@@ -435,26 +435,23 @@
+ 
+   /**
+    * Searches the recommended ISBN, one alternate ISBN, then title and author, stopping as soon as
+-   * an untried release clears the profile and score floor. Indexers without ISBN search support
+-   * participate in the first pass by title and author and are not called again.
++   * an untried release clears the profile and score floor. Only after exhausting those sources
++   * do we send a title/author search to Soulseek.
+    *
+    * `allTried` separates the two ways of coming back empty, because they read very differently to
+    * whoever picks up the request: nothing was good enough, or nothing new is left.
+    */
+-  private async pickReleases(request: BookRequestRow, settings: BookRequestAutomationSettings): Promise<ReleasePicks> {
++  private async pickReleases(request: BookRequestRow, settings: BookRequestAutomationSettings, retry: boolean): Promise<ReleasePicks> {
+     const profiled = releaseProfileIsActive(settings.profiles[request.mediaKind]);
+     const tried = await this.downloads.findTriedReleaseKeys(request.id);
+     const releases = new Map<string, ReleaseCandidateItem>();
+     const indexers = new Map<number, IndexerSearchStatus>();
+     const isbns = bookRequestSearchIsbns(request).slice(0, 2);
+-    const variants: AutomationSearchVariant[] =
+-      isbns.length === 0
+-        ? [{ indexerMode: 'all' }]
+-        : [
+-            { indexerMode: 'all' },
+-            ...isbns.slice(1).map((isbn) => ({ indexerMode: 'isbn-capable' as const, isbn })),
+-            { indexerMode: 'isbn-capable', isbn: null },
+-          ];
++    const variants: AutomationSearchVariant[] = [{ indexerMode: 'ordinary' }];
++    if (isbns[1]) variants.push({ indexerMode: 'isbn-capable', isbn: isbns[1] });
++    if (isbns.length) variants.push({ indexerMode: 'isbn-capable', isbn: null });
++    variants.push({ indexerMode: 'soulseek', isbn: null });
++    let soulseekAvailable = false;
+ 
+     let picks: ReleasePicks = {
+       candidates: [],
+@@ -466,13 +463,18 @@
+       uncoveredIndexerCount: 0,
+     };
+ 
+-    for (const [index, variant] of variants.entries()) {
+-      if (index > 0) await this.searchDelay.wait();
++    for (const variant of variants) {
++      if (variant.indexerMode === 'soulseek' && !soulseekAvailable) break;
++      // Only the ISBN variants contact a source already searched in this pass.
++      if (variant.indexerMode === 'isbn-capable') await this.searchDelay.wait();
+ 
+       const result = await this.releases.search(request, {
+         indexerMode: variant.indexerMode,
++        // A peer's slot and queue are live facts, not reusable search results.
++        ...(retry || variant.indexerMode === 'soulseek' ? { refresh: true } : {}),
+         ...(variant.isbn !== undefined ? { overrides: { isbn: variant.isbn } } : {}),
+       });
++      if (variant.indexerMode === 'ordinary') soulseekAvailable = result.soulseekAvailable === true;
+       for (const status of result.indexers) indexers.set(status.indexerId, status);
+       for (const release of result.releases) {
+         const key = `${release.indexerId}:${release.guid}`;
+--- a/server/src/modules/book-request/fulfillment/request-automation.service.test.ts
++++ b/server/src/modules/book-request/fulfillment/request-automation.service.test.ts
+@@ -307,7 +307,7 @@
+     await settle();
+ 
+     expect(releases.search).toHaveBeenCalledTimes(1);
+-    expect(releases.search).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { indexerMode: 'all' });
++    expect(releases.search).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { indexerMode: 'ordinary' });
+     expect(searchDelay.wait).not.toHaveBeenCalled();
+   });
+ 
+@@ -396,7 +396,7 @@
+     await settle();
+ 
+     expect(releases.search).toHaveBeenCalledTimes(1);
+-    expect(releases.search).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { indexerMode: 'all' });
++    expect(releases.search).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { indexerMode: 'ordinary' });
+     expect(searchDelay.wait).not.toHaveBeenCalled();
+   });
+ 
+--- a/server/src/modules/book-request/indexers/indexer-search.service.ts
++++ b/server/src/modules/book-request/indexers/indexer-search.service.ts
+@@ -44,9 +44,14 @@
+ /** A ceiling on the merged list. The picker shows a ranked shortlist, not a tracker browser. */
+ const MAX_MERGED_RELEASES = 100;
+ 
++interface SearchResult extends ReleaseSearchResult {
++  /** Internal to the ordinary automation pass; no additional config lookup for an absent fallback. */
++  soulseekAvailable?: boolean;
++}
++
+ interface CacheEntry {
+   requestId: number;
+-  result: ReleaseSearchResult;
++  result: SearchResult;
+   resultExpiresAt: number;
+   candidatesExpireAt: number;
+   query: ReleaseQuery;
+@@ -54,7 +59,7 @@
+   candidates: Map<string, ReleaseCandidate>;
+ }
+ 
+-export type IndexerSearchMode = 'all' | 'isbn-capable';
++export type IndexerSearchMode = 'all' | 'ordinary' | 'isbn-capable' | 'soulseek';
+ 
+ interface IndexerSearchOptions {
+   refresh?: boolean;
+@@ -75,7 +80,7 @@
+     private readonly operationLock: IndexerOperationLock,
+   ) {}
+ 
+-  async search(request: BookRequestRow, options: IndexerSearchOptions = {}): Promise<ReleaseSearchResult> {
++  async search(request: BookRequestRow, options: IndexerSearchOptions = {}): Promise<SearchResult> {
+     const mediaKind = request.mediaKind;
+     if (!isBookRequestMediaKind(mediaKind)) throw new BadRequestException(RETIRED_MEDIUM_REFUSAL);
+ 
+@@ -100,7 +105,14 @@
+     // permanent property of the source has no business in a list of search outcomes. Counted, so
+     // an empty list can still say why it is empty.
+     const compatible = configs.filter((config) => this.carriesMedium(config, query.mediaKind));
+-    const searchable = options.indexerMode === 'isbn-capable' ? compatible.filter((config) => this.searchesIsbn(config)) : compatible;
++    const mode = options.indexerMode ?? 'all';
++    const searchable =
++      mode === 'all'
++        ? compatible
++        : compatible.filter((config) => {
++            if (String(config.adapterType) === 'soulseek') return mode === 'soulseek';
++            return mode === 'ordinary' || (mode === 'isbn-capable' && this.searchesIsbn(config));
++          });
+     const uncoveredIndexerCount = configs.length - compatible.length;
+ 
+     const started = Date.now();
+@@ -113,6 +125,7 @@
+     for (const { config, releases, query: indexerQuery, failure, error } of outcomes) {
+       const seedsBack = this.registry.seedsBack(config.adapterType);
+       const delivery = this.registry.delivery(config.adapterType);
++      const soulseek = String(config.adapterType) === 'soulseek';
+       if (failure) {
+         statuses.push({
+           indexerId: config.id,
+@@ -150,8 +163,13 @@
+           const key = candidateKey(candidate);
+           if (candidates.has(key)) continue;
+ 
++          const release = scoreRelease(candidate, scoringRequest, soulseek);
++          if (mode !== 'all' && release.manualOnly) {
++            filtered++;
++            continue;
++          }
+           candidates.set(key, candidate);
+-          scored.push({ scored: scoreRelease(candidate, scoringRequest), indexerName: config.name, managerPriority: config.managerPriority });
++          scored.push({ scored: release, indexerName: config.name, managerPriority: config.managerPriority });
+           kept++;
+         }
+       } catch (error) {
+@@ -209,7 +227,8 @@
+     );
+     const releases = items.slice(0, MAX_MERGED_RELEASES).map(({ item }) => item);
+ 
+-    const result: ReleaseSearchResult = {
++    const result: SearchResult = {
++      ...(mode === 'ordinary' && searchable.length < compatible.length ? { soulseekAvailable: true } : {}),
+       releases,
+       criteria: toSearchCriteria(scoringRequest, availableIsbns),
+       indexers: statuses,
+@@ -292,7 +311,7 @@
+     }
+   }
+ 
+-  private async withCurrentColors(result: ReleaseSearchResult): Promise<ReleaseSearchResult> {
++  private async withCurrentColors(result: SearchResult): Promise<SearchResult> {
+     const rows = await this.indexers.findColorsByIds(result.indexers.map((indexer) => indexer.indexerId));
+     const colors = new Map(rows.map((row) => [row.id, row.color]));
+     return {
+--- a/server/src/modules/book-request/indexers/release-scoring.ts
++++ b/server/src/modules/book-request/indexers/release-scoring.ts
+@@ -60,6 +60,10 @@
+   abridged: -25,
+ } as const;
+ 
++// Peer shares have neither a swarm nor a ratio. Give those points to work identity,
++// leaving format, size and penalties on their usual scale and the reasons additive.
++const SOULSEEK_MATCH_WEIGHT = 100 - WEIGHTS.preferredFormat - WEIGHTS.expectedSize;
++
+ const TITLE_WEIGHT = 0.7;
+ const AUTHOR_WEIGHT = 0.3;
+ 
+@@ -175,29 +179,45 @@
+   candidate: ReleaseCandidate;
+   score: number;
+   reasons: ReleaseScoreReason[];
++  manualOnly: boolean;
+ }
+ 
+-export function scoreRelease(candidate: ReleaseCandidate, request: ScoringRequest): ScoredRelease {
+-  const reasons: ReleaseScoreReason[] = [];
++export function scoreRelease(candidate: ReleaseCandidate, request: ScoringRequest, soulseek = false): ScoredRelease {
++  const match = matchReason(candidate, request, soulseek);
++  const format = formatReason(resolveFormats(candidate), request);
++  const reasons = [match, format];
+ 
+-  reasons.push(matchReason(candidate, request));
+-  reasons.push(formatReason(resolveFormats(candidate), request));
+-
+   const sizeReason = sizeReasonFor(candidate, request);
+   if (sizeReason) reasons.push(sizeReason);
+ 
+-  if (candidate.seeders !== null) {
++  if (!soulseek && candidate.seeders !== null) {
+     reasons.push({ code: 'seeders', points: round(seederScore(candidate.seeders)), detail: String(candidate.seeders) });
+   }
+ 
+-  if (candidate.freeleech) reasons.push({ code: 'freeleech', points: WEIGHTS.freeleech });
+-  if (candidate.fileCount !== undefined && candidate.fileCount > SEVERAL_BOOKS_SUSPICION_THRESHOLD) {
++  if (!soulseek && candidate.freeleech) reasons.push({ code: 'freeleech', points: WEIGHTS.freeleech });
++  // A Soulseek audiobook is a group of tracks, not a torrent with an unknown manifest.
++  const groupedTracks = soulseek && request.mediaKind === 'audiobook';
++  if (!groupedTracks && candidate.fileCount !== undefined && candidate.fileCount > SEVERAL_BOOKS_SUSPICION_THRESHOLD) {
+     reasons.push({ code: 'likelySeveralBooks', points: WEIGHTS.likelySeveralBooks, detail: String(candidate.fileCount) });
+   }
+-  if (releaseIsAbridged(candidate) === true) reasons.push({ code: 'abridged', points: WEIGHTS.abridged });
++  const abridged = releaseIsAbridged(candidate) === true;
++  if (abridged) reasons.push({ code: 'abridged', points: WEIGHTS.abridged });
+ 
++  // A lower configured floor must not turn uncertain peer metadata into permission.
++  // Require the plugin's positive availability/completeness signal and a full work match.
++  const manualOnly =
++    soulseek &&
++    (candidate.soulseekAutomatic !== true ||
++      !candidate.language ||
++      (request.mediaKind === 'audiobook' && (candidate.audio?.bitrateKbps ?? 0) <= 0) ||
++      match.code !== 'authorMatch' ||
++      match.points !== SOULSEEK_MATCH_WEIGHT ||
++      format.code === 'unknownFormat' ||
++      sizeReason?.code !== 'expectedSize' ||
++      abridged);
++
+   const total = reasons.reduce((sum, reason) => sum + reason.points, 0);
+-  return { candidate, score: Math.max(0, Math.min(100, round(total))), reasons };
++  return { candidate, score: Math.max(0, Math.min(100, round(total))), reasons, manualOnly };
+ }
+ 
+ export function toReleaseItem(scored: ScoredRelease, indexerName: string, request: ScoringRequest): ReleaseCandidateItem {
+@@ -255,8 +275,8 @@
+  * symmetric comparison so an exact work stays exact after its author, year and format are removed,
+  * while a sequel or a picture book that merely contains the requested title loses points.
+  */
+-function matchReason(candidate: ReleaseCandidate, request: ScoringRequest): ReleaseScoreReason {
+-  const titleScore = titleSimilarity(candidate, request);
++function matchReason(candidate: ReleaseCandidate, request: ScoringRequest, soulseek: boolean): ReleaseScoreReason {
++  const titleScore = titleSimilarity(candidate, request, soulseek);
+   const authors = request.authors.filter(Boolean);
+   const authorScore = authors.length > 0 ? authorSimilarity(candidate, authors) : null;
+   const candidateSeriesIndex = [candidate.bookTitle, candidate.title]
+@@ -269,8 +289,11 @@
+     statedSeriesMismatch(candidate, request) ??
+     (request.seriesIndex !== null && candidateSeriesIndex !== undefined && !sameSeriesPosition(request.seriesIndex, candidateSeriesIndex));
+ 
+-  const requestedIsbns = [...request.isbns, normalizeMetadataIsbn(request.isbn13), normalizeMetadataIsbn(request.isbn10)].filter(Boolean);
+-  if (requestedIsbns.length > 0 && (titleScore > 0 || (authorScore ?? 0) > 0)) {
++  // Peer filenames are not catalogue records; a number alone cannot replace a work match.
++  const requestedIsbns = soulseek
++    ? null
++    : [...request.isbns, normalizeMetadataIsbn(request.isbn13), normalizeMetadataIsbn(request.isbn10)].filter(Boolean);
++  if (requestedIsbns?.length && (titleScore > 0 || (authorScore ?? 0) > 0)) {
+     // The stated field first, then the release name. Both go through `extractIsbns`, which is what
+     // makes the stated one safe to read: MyAnonaMouse puts `ASIN:B08G9PRS1K` in the same field, and
+     // an ASIN carries no ten- or thirteen-digit run for the pattern to find.
+@@ -287,7 +310,7 @@
+   const combined = authorScore === null ? titleScore : titleScore * TITLE_WEIGHT + authorScore * AUTHOR_WEIGHT;
+   return {
+     code: authorScore !== null && authorScore > 0 && titleScore > 0 ? 'authorMatch' : 'titleMatch',
+-    points: round(combined * WEIGHTS.match),
++    points: round(combined * (soulseek ? SOULSEEK_MATCH_WEIGHT : WEIGHTS.match)),
+   };
+ }
+ 
+@@ -349,16 +372,22 @@
+  * whole identity of a title such as 1984; other bare numbers are years, series positions or
+  * version flags. Requested author tokens are removed only where they are not also title tokens.
+  */
+-function titleSimilarity(candidate: ReleaseCandidate, request: ScoringRequest): number {
++function titleSimilarity(candidate: ReleaseCandidate, request: ScoringRequest, soulseek: boolean): number {
+   if (candidate.bookTitle?.trim()) return symmetricTitleSimilarity(request.title, candidate.bookTitle);
+ 
+   const requestedTokens = new Set(significantTokens(tokenizeTitleText(normalizeTitleText(request.title))));
+   const authorTokens = new Set(request.authors.flatMap((author) => significantTokens(tokenizeTitleText(normalizeTitleText(author)))));
+-  const candidateTokens = tokenizeTitleText(normalizeTitleText(candidate.title));
+-  const hasTerminalReleaseGroup = /-\s*[\p{L}\p{N}]{2,20}$/u.test(candidate.title.trim());
++  const title = soulseek ? candidate.title.replace(/\b\d+\s*kbps\b/gi, '') : candidate.title;
++  const candidateTokens = tokenizeTitleText(normalizeTitleText(title));
++  const hasTerminalReleaseGroup = !soulseek && /-\s*[\p{L}\p{N}]{2,20}$/u.test(candidate.title.trim());
+   const comparable = candidateTokens.filter((token, index) => {
+     if (requestedTokens.has(token)) return true;
+     if (authorTokens.has(token) || RELEASE_TITLE_NOISE.has(token)) return false;
++    if (soulseek) {
++      // Keep sequel numbers and trailing words in filenames; only discard release labels.
++      if (candidate.language && (token.length === 2 || TITLE_LANGUAGE_TOKENS.has(token)) && languagesAgree(candidate.language, token)) return false;
++      return !/^(?:19|20)\d{2}$/.test(token);
++    }
+     if (/^\d+(?:\.\d+)?$/.test(token) || /^(?:v|ver|version)\d+$/.test(token)) return false;
+     if (hasTerminalReleaseGroup && index === candidateTokens.length - 1) return false;
+     return true;

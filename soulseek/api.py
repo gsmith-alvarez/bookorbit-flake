@@ -5,9 +5,10 @@ from http.client import HTTPConnection, HTTPException
 
 
 class Problem(Exception):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, *, upstream_status=None):
         super().__init__(message)
         self.status = status
+        self.upstream_status = upstream_status
 
 
 class Api:
@@ -35,7 +36,8 @@ class Api:
             if not 200 <= response.status < 300:
                 code = response.status
                 status = code if service == 'BookOrbit' and 400 <= code < 500 else 502
-                raise Problem(f'{service} refused {method} {path.split("?")[0]} (HTTP {code}).', status)
+                raise Problem(f'{service} refused {method} {path.split("?")[0]} (HTTP {code}).',
+                              status, upstream_status=code)
             body = response.read(16 * 1024 * 1024 + 1)
             if len(body) > 16 * 1024 * 1024:
                 raise Problem(f'{service} response too large. Narrow your search.', 502)

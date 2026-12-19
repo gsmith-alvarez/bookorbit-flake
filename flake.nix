@@ -13,8 +13,14 @@
         ps.flask
         ps.waitress
       ]);
-      companion = pkgs.writeShellScriptBin "bookorbit-soulseek" ''
-        exec ${python}/bin/python3 ${./soulseek}/app.py
+      companion = pkgs.runCommand "bookorbit-soulseek" { } ''
+        mkdir -p "$out/bin"
+        ln -s ${pkgs.writeShellScript "bookorbit-soulseek" ''
+          exec ${python}/bin/python3 ${./soulseek}/app.py
+        ''} "$out/bin/bookorbit-soulseek"
+        ln -s ${pkgs.writeShellScript "bookorbit-soulseek-worker" ''
+          exec ${python}/bin/python3 ${./soulseek}/worker.py
+        ''} "$out/bin/bookorbit-soulseek-worker"
       '';
       outputs = {
         inherit bookorbit;
@@ -113,6 +119,8 @@
               "bookorbit-bootstrap.service"
               "bookorbit-connections.service"
               "bookorbit-soulseek.service"
+              "bookorbit-soulseek-worker.socket"
+              "bookorbit-soulseek-worker.service"
               "qbittorrent.service"
               "sabnzbd.service"
             ] (name: units.${name}.unit)

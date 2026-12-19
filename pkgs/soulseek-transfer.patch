@@ -1,0 +1,152 @@
+diff -r a/server/src/modules/book-request/fulfillment/direct-download.service.ts b/server/src/modules/book-request/fulfillment/direct-download.service.ts
+--- a/server/src/modules/book-request/fulfillment/direct-download.service.ts
++++ b/server/src/modules/book-request/fulfillment/direct-download.service.ts
+@@ -15,6 +15,7 @@
+ import type { BookRequestDownloadRow } from '../../../db/schema';
+ import type { DownloadStatus } from '../download-clients/download-client-adapter';
+ import { BookRequestDownloadRepository } from './book-request-download.repository';
++import { managedGuid, transferSoulseek } from './soulseek-transfer';
+ 
+ /**
+  * Where BookOrbit's own fetches land, and therefore the boundary the import may read one out of.
+@@ -158,7 +159,7 @@
+   }
+ 
+   async add(release: DirectDownloadRequest): Promise<{ clientKey: string }> {
+-    const url = await ensureSafeUrl(release.fileUrl, { allowPrivate: ALLOW_PRIVATE });
++    const url = managedGuid(release.fileUrl) ?? await ensureSafeUrl(release.fileUrl, { allowPrivate: ALLOW_PRIVATE });
+ 
+     const directory = join(this.root, release.clientKey);
+     const target = safeJoin(directory, stagedDirectFileName(release.fileName, release.format));
+@@ -181,9 +182,13 @@
+       return false;
+     }
+ 
+-    const url = await ensureSafeUrl(download.directUrl, { allowPrivate: ALLOW_PRIVATE });
++    const url = managedGuid(download.directUrl) ?? await ensureSafeUrl(download.directUrl, { allowPrivate: ALLOW_PRIVATE });
+     const directory = join(this.root, download.clientKey);
+     const target = safeJoin(directory, download.directFileName);
++    if (typeof url === 'string') {
++      this.start(download.id, download.clientKey, url, target, directory, 0, null, download.totalBytes);
++      return true;
++    }
+     const existingBytes = await stat(target)
+       .then((entry) => (entry.isFile() ? entry.size : 0))
+       .catch(() => 0);
+@@ -202,7 +207,7 @@
+   private start(
+     downloadId: number,
+     clientKey: string,
+-    url: URL,
++    url: URL | string,
+     target: string,
+     directory: string,
+     offset: number,
+@@ -220,7 +225,17 @@
+ 
+     // Deliberately not awaited: `add` hands the work over the way a torrent client does, and the
+     // poll loop is what reports on it from here.
+-    const task = this.run(downloadId, clientKey, url, target, controller.signal, offset, validator, expectedBytes)
++    const transfer = typeof url === 'string'
++      ? transferSoulseek(downloadId, url, directory, AbortSignal.any([controller.signal, AbortSignal.timeout(MAX_TRANSFER_MS)]),
++          (downloadedBytes, totalBytes) => this.progress.set(clientKey, {
++            state: 'downloading', downloadedBytes, totalBytes, contentPath: null,
++          })).then(({ contentPath, total }) => {
++            this.progress.set(clientKey, {
++              state: 'completed', downloadedBytes: total, totalBytes: total, contentPath, terminalAt: Date.now(),
++            });
++          })
++      : this.run(downloadId, clientKey, url, target, controller.signal, offset, validator, expectedBytes);
++    const task = transfer
+       .catch((error: unknown) => {
+         if (controller.signal.aborted) return;
+         const message = error instanceof Error ? error.message : String(error);
+diff -r a/server/src/modules/book-request/fulfillment/request-fulfillment.service.ts b/server/src/modules/book-request/fulfillment/request-fulfillment.service.ts
+--- a/server/src/modules/book-request/fulfillment/request-fulfillment.service.ts
++++ b/server/src/modules/book-request/fulfillment/request-fulfillment.service.ts
+@@ -1,3 +1,4 @@
++import { checkedManifest, managedGuid } from './soulseek-transfer';
+ import { createHash } from 'node:crypto';
+ import { extname } from 'node:path';
+ import {
+@@ -714,6 +715,7 @@
+       // has to speak about the name the importer will classify rather than the one the source
+       // happened to state, or it can call a release ready that the importer finds no book in.
+       const fileName = stagedDirectFileName(file.fileName, file.format);
++      const managed = String(indexer.adapterType) === 'soulseek' && managedGuid(file.url);
+       return {
+         ...snapshot,
+         source: 'direct_url',
+@@ -727,7 +729,9 @@
+         // Nothing is seeded back, so a seed goal would only mislead the client.
+         seedRatioGoal: null,
+         seedTimeMinutes: null,
+-        inspection: directFileInspection(fileName, file.sizeBytes),
++        inspection: managed
++          ? managedInspection(checkedManifest(file.managedFiles ?? [], file.sizeBytes))
++          : directFileInspection(fileName, file.sizeBytes),
+       };
+     }
+ 
+@@ -1150,6 +1154,19 @@
+   };
+ }
+ 
++function managedInspection(entries: { name: string; size: number }[]): ReleaseFileInspection {
++  const files = entries.map(({ name, size }) => ({ path: name, sizeBytes: size, bookFile: isSupportedBookFile(name) }));
++  const plan = interpretRelease(files);
++  if (plan.units.length !== 1 || plan.units[0].contentFileCount !== files.length || files.some((f) => !f.bookFile)) {
++    throw grabError('GRAB_RELEASE_REFUSED', 'The Soulseek batch is not one complete book');
++  }
++  return {
++    source: 'direct_url', status: 'ready', files: files.slice(0, MAX_DISPLAYED_MANIFEST_FILES),
++    totalFiles: files.length, primaryFileCount: files.length, truncated: files.length > MAX_DISPLAYED_MANIFEST_FILES,
++    ...unitFields(plan),
++  };
++}
++
+ function metadataUnavailableInspection(source: 'magnet' | 'nzb_file'): ReleaseFileInspection {
+   return {
+     source,
+diff -r a/server/src/modules/book-request/indexers/indexer-adapter.ts b/server/src/modules/book-request/indexers/indexer-adapter.ts
+--- a/server/src/modules/book-request/indexers/indexer-adapter.ts
++++ b/server/src/modules/book-request/indexers/indexer-adapter.ts
+@@ -81,6 +81,7 @@
+  */
+ export interface ReleaseCandidate {
+   indexerId: number;
++  soulseekAutomatic?: boolean;
+   /** Stable within an indexer, and how a grab names the release it wants. */
+   guid: string;
+   title: string;
+@@ -201,6 +202,7 @@
+ /** One file, resolved from a release that is served over plain HTTP rather than as a torrent. */
+ export interface ReleaseFile {
+   url: string;
++  managedFiles?: { name: string; size: number }[];
+   fileName: string;
+   /** Known here even where the search could not state one, since a single file has a real size. */
+   sizeBytes: number | null;
+diff -r a/server/src/modules/book-request/indexers/plugins/plugin-host.ts b/server/src/modules/book-request/indexers/plugins/plugin-host.ts
+--- a/server/src/modules/book-request/indexers/plugins/plugin-host.ts
++++ b/server/src/modules/book-request/indexers/plugins/plugin-host.ts
+@@ -153,6 +153,11 @@
+       const file = await this.guard(config, () =>
+         this.plugin.resolveFile!(toPluginRelease(release), toPluginConfig(config), this.host(config, signal), signal),
+       );
++      // This is an opaque local selection, not a URL for the HTTP downloader.
++      if (String(config.adapterType) === 'soulseek' && process.env.BOOKORBIT_SOULSEEK_SOCKET &&
++          /^[a-f0-9]{64}$/.test(release.guid) && file.url === `urn:bookorbit:soulseek:${release.guid}`) {
++        return file;
++      }
+       // The URL is about to be handed to a download client, so it is checked here rather than
+       // trusted: this is the one value a plugin produces that reaches the network on its own.
+       try {
+@@ -377,6 +382,7 @@
+ 
+   return {
+     indexerId,
++    soulseekAutomatic: 'soulseekAutomatic' in raw && raw.soulseekAutomatic === true,
+     guid,
+     title,
+     ...optional('bookTitle', text(raw.bookTitle, MAX_PLUGIN_TEXT_LENGTH)),

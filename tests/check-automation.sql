@@ -37,9 +37,9 @@ DECLARE
 BEGIN
     ASSERT pg_temp.destination('ebook') = ARRAY['10', '11'], 'audio-only setup must preserve book destinations';
     ASSERT pg_temp.destination('audiobook') = ARRAY['', ''], 'missing audio folder must clear both IDs';
-    ASSERT (SELECT array_agg(adapter_type::text ORDER BY adapter_type) = ARRAY['libgen', 'librivox']
+    ASSERT (SELECT array_agg(adapter_type::text ORDER BY adapter_type) = ARRAY['libgen', 'librivox', 'soulseek']
                    AND bool_and(enabled AND credentials_enc IS NULL)
-            FROM request_indexers), 'expected only the two selected sources, once each, without credentials';
+            FROM request_indexers), 'expected only the selected sources, once each, without credentials';
     ASSERT (SELECT 'pdf' = ANY(string_to_array(settings->>'ebookFormats', ','))
             FROM request_indexers WHERE adapter_type = 'libgen'), 'LibGen must include PDF';
 

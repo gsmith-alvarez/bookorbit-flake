@@ -51,9 +51,20 @@ in
       {
         inherit src;
         inherit (app) version;
+        patches = [
+          ./soulseek-transfer.patch
+          ./soulseek-ranking.patch
+        ];
+        postPatch = ''
+          cp ${./soulseek-transfer.ts} server/src/modules/book-request/fulfillment/soulseek-transfer.ts
+        '';
       };
 
   plugins = builtins.mapAttrs indexer pins.plugins // {
+    soulseek = pkgs.runCommand "bookorbit-soulseek-indexer" { nativeBuildInputs = [ nodejs ]; } ''
+      node --check ${../plugins/soulseek/index.mjs}
+      install -Dm444 ${../plugins/soulseek/index.mjs} "$out/index.mjs"
+    '';
     project-gutenberg = pkgs.runCommand "bookorbit-project-gutenberg" { } ''
       install -Dm444 ${../plugins/project-gutenberg/index.mjs} "$out/index.mjs"
     '';

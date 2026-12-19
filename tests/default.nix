@@ -29,6 +29,7 @@ pkgs.runCommand "bookorbit-integration"
     export APP_DATA_PATH="$TMPDIR/data"
     ${installPlugins}
     cd ${bookorbit}/lib/bookorbit
+    ${python}/bin/python3 ${./check-worker.py} ${./check-native.mjs}
     node --input-type=module <<'JS'
     import assert from 'node:assert/strict';
     import loaderModule from './dist/modules/book-request/indexers/plugins/plugin-loader.service.js';
@@ -37,7 +38,7 @@ pkgs.runCommand "bookorbit-integration"
     const adapters = await loader.load();
     assert.deepEqual(loader.loadFailures(), []);
     assert.deepEqual(adapters.map(adapter => adapter.type).sort(), [
-      'audiobookbay', 'libgen', 'librivox', 'project-gutenberg', 'standard-ebooks',
+      'audiobookbay', 'libgen', 'librivox', 'project-gutenberg', 'soulseek', 'standard-ebooks',
     ]);
     JS
 
@@ -64,7 +65,7 @@ pkgs.runCommand "bookorbit-integration"
       --set=books="/media/My Books" --set=audiobooks="/mnt/Spoken Word" \
       --set=librivoxTier=false \
       --set=settings='{"book_request_release_profile_audiobook":[]}' \
-      --set=sources='["librivox","libgen"]' \
+      --set=sources='["librivox","libgen","soulseek"]' \
       --set=automation=${../scripts/automation.sql} \
       --file=${./check-automation.sql}
 

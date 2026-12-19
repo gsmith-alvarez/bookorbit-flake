@@ -115,13 +115,14 @@ services.bookorbit.integrations = {
 
 Both use `category = "bookorbit"` by default. Match this to the BookOrbit side. Prepare writable directories and shared access first. qBittorrent merges `categories.json` before startup; override `configDirectory` for a custom profile. SABnzbd repairs and unpacks before import. Don't declare the same category twice. For an existing local `shelfmark.service`, set `integrations.shelfmark.enable` and `integrations.shelfmark.configDirectory` to seed missing dock, audiobook and URL settings without replacing existing choices.
 
-## Soulseek companion
+## Soulseek
 
-This optional private browser app fills an approved request from a local slskd instance. It is **not** an in-app indexer: BookOrbit never fetches private download URLs. Search and preview do not enqueue anything. The app uses slskd's batch API and BookOrbit's native request upload, so imports follow the same destination and verification rules as manual uploads.
+Enable the **native indexer** for Requests, the **browser companion** for manual uploads, or both. Both use an existing local slskd 0.26.2 instance. Only use material you are allowed to download. **Searches disclose terms to the Soulseek network**, including title and author for automatic requests.
 
 ```nix
+services.bookorbit.plugins.soulseek.enable = true;
 services.bookorbit.soulseek = {
-  enable = true;
+  enable = false; # true only if you also want the standalone companion
   apiKeyFile = "/run/keys/slskd"; # runtime file, raw slskd read/write key
   downloads = "/srv/slskd/complete"; # slskd's completed directory
   slskdPort = 5030;
@@ -129,7 +130,19 @@ services.bookorbit.soulseek = {
 };
 ```
 
-Use slskd 0.26.2 with normal destination handling (not the literal `{}` subdirectory override). Create `bookorbit` inside the completed directory, writable by slskd and readable by the service. If needed set `systemd.services.bookorbit-soulseek.serviceConfig.SupplementaryGroups` to a shared group. Make both APIs reachable on loopback; a local proxy into a VPN namespace works. Serve the companion at `/` through a **private HTTPS** proxy to `127.0.0.1:6062` or an SSH tunnel. Never expose this to the public internet.
+Use normal slskd destination handling (not the literal `{}` override). Create `bookorbit` inside the completed directory, writable by slskd and readable by the enabled services. If needed set `systemd.services.bookorbit-soulseek-worker.serviceConfig.SupplementaryGroups` and the companion's `bookorbit-soulseek` equivalent to a shared group. Make slskd reachable on loopback; a local proxy into a VPN namespace works.
+
+### Native Requests indexer
+
+Use this flake's BookOrbit package: the plugin alone cannot handle asynchronous peer transfers on stock BookOrbit. Test **Soulseek (slskd)** in Requests. No BookOrbit API key, path mapping or extra TCP port is needed. The project URL is informational. BookOrbit uses a private Unix socket; the worker alone needs the slskd key. The worker keeps peer and transfer details in private state. Search and inspection do not enqueue files.
+
+Manual release searches include Soulseek. If automatic downloads are on, BookOrbit searches it only after the usual searches find no eligible, untried release. The score rewards title and author match rather than invented seed counts. Unattended selection also requires an explicit English label (`[en]`, `[eng]`, `[English]`, parentheses or an English-labelled folder), an available peer, plausible size and a full match. Audio needs a known bitrate; multi-track downloads need explicit complete numbering such as `01 of 12`. Other results remain available for manual review. Check track counts before selecting. Existing profiles, attempt limits and import verification still apply.
+
+Each grab uses one slskd batch. BookOrbit resumes the same batch after restart and stages a copy only after every file succeeds. Allow space for both copies. Cancellation targets only unfinished transfers in that batch. After verifying an import, remove only its `bookorbit/<batch-id>` directory in slskd's completed folder. Disable the source in Requests and finish or cancel existing jobs before removing it.
+
+### Optional companion
+
+Serve the companion at `/` through a **private HTTPS** proxy to `127.0.0.1:6062` or an SSH tunnel. Never expose it to the public internet.
 
 1. Create a dedicated **Read and write** BookOrbit API key with **Manage book requests** only. This is separate from `apiKeyFile`. Enter it at sign-in. The key stays in memory, including during any active upload, never in persistent job records.
 2. Choose an approved, searching or failed request with a destination. Review the query before searching: it is shared with Soulseek. Use only authorized sources. Select **View files** to check the edition and track list, then **Queue download**. Multi-track audio is grouped by peer, folder and format; check that all parts were returned. Each M4B is offered separately.
@@ -146,6 +159,7 @@ Each `plugins.<slug>.enable` defaults to false. Plugins execute **inside the ser
 | `standard-ebooks` | [Standard Ebooks](https://github.com/norbsmaq/bookorbit-standard-ebooks), optional Patrons Circle feed |
 | `audiobookbay` | [AudiobookBay](https://github.com/MichelfrancisBustillos/bookorbit-audiobookbay), requires a torrent client |
 | `libgen` | [Library Genesis](https://github.com/orbit-plugins/bookorbit-plugins-extra), EPUB, PDF and AZW3 |
+| `soulseek` | [slskd](https://github.com/slskd/slskd) via the [private worker](#soulseek), e-books and audiobooks |
 
 `registerSources` seeds missing bundled sources in native local PostgreSQL. UI edits and disabled flags survive restarts. Disable a source in Requests before removing its code. To bring your own pinned plugin, set `extraIndexers.<slug>` to a derivation containing `index.mjs` at its root and register it manually. Code mounts are read-only. The Gutenberg timer checks daily for a weekly refresh; the first sync must finish before searching. See `journalctl -u bookorbit-gutenberg.service`.
 

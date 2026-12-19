@@ -7,6 +7,35 @@ let
   absolute = types.addCheck (types.strMatching "/.+") (
     s: !builtins.hasContext s && !lib.hasPrefix "/nix/store/" s
   );
+  native = server.plugins.soulseek.enable;
+  socket = "/run/bookorbit-soulseek-worker.sock";
+  sandbox = name: {
+    ExecStart = lib.getExe' companion name;
+    LoadCredential = "slskd:${cfg.apiKeyFile}";
+    DynamicUser = true;
+    StateDirectory = name;
+    StateDirectoryMode = "0700";
+    RuntimeDirectory = name;
+    BindReadOnlyPaths = [ "${cfg.downloads}/bookorbit:/run/${name}/batches" ];
+    InaccessiblePaths = [ cfg.downloads ];
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    NoNewPrivileges = true;
+    ProtectKernelTunables = true;
+    ProtectControlGroups = true;
+    CapabilityBoundingSet = "";
+    RestrictAddressFamilies = [
+      "AF_UNIX"
+      "AF_INET"
+    ];
+    IPAddressDeny = "any";
+    IPAddressAllow = "localhost";
+    UMask = "0077";
+    Restart = "on-failure";
+    RestartSec = "10s";
+  };
 in
 {
   options.services.bookorbit.soulseek = {
@@ -27,59 +56,63 @@ in
     };
     downloads = mkOption {
       type = absolute;
-      description = "slskd completed downloads root; only its bookorbit child is mounted for the companion.";
+      description = "slskd completed downloads root; only its bookorbit child is mounted in the private services.";
     };
   };
-  config = lib.mkIf (server.enable && cfg.enable) {
+  config = lib.mkIf (server.enable && (cfg.enable || native)) {
     assertions = [
       {
         assertion =
-          lib.length (
-            lib.unique [
-              cfg.port
+          cfg.slskdPort != server.environment.PORT
+          && (
+            !cfg.enable
+            || !builtins.elem cfg.port [
               cfg.slskdPort
               server.environment.PORT
             ]
-          ) == 3;
+          );
         message = "BookOrbit, Soulseek companion and slskd require distinct loopback ports.";
       }
     ];
-    systemd.services.bookorbit-soulseek = {
-      description = "BookOrbit Soulseek request companion";
-      after = [ "bookorbit.service" ];
-      wantedBy = [ "multi-user.target" ];
-      environment = {
-        PORT = toString cfg.port;
-        BOOKORBIT_PORT = toString server.environment.PORT;
-        SLSKD_PORT = toString cfg.slskdPort;
-        BATCH_ROOT = "/run/bookorbit-soulseek/batches";
+    systemd = {
+      sockets.bookorbit-soulseek-worker = lib.mkIf native {
+        description = "Private BookOrbit Soulseek transfer socket";
+        wantedBy = [ "sockets.target" ];
+        socketConfig = {
+          ListenStream = socket;
+          SocketUser = server.user;
+          SocketMode = "0600";
+          RemoveOnStop = true;
+        };
       };
-      serviceConfig = {
-        ExecStart = lib.getExe' companion "bookorbit-soulseek";
-        LoadCredential = "slskd:${cfg.apiKeyFile}";
-        DynamicUser = true;
-        StateDirectory = "bookorbit-soulseek";
-        StateDirectoryMode = "0700";
-        RuntimeDirectory = "bookorbit-soulseek";
-        BindReadOnlyPaths = [ "${cfg.downloads}/bookorbit:/run/bookorbit-soulseek/batches" ];
-        InaccessiblePaths = [ cfg.downloads ];
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        NoNewPrivileges = true;
-        ProtectKernelTunables = true;
-        ProtectControlGroups = true;
-        CapabilityBoundingSet = "";
-        RestrictAddressFamilies = [
-          "AF_UNIX"
-          "AF_INET"
-        ];
-        IPAddressDeny = "any";
-        IPAddressAllow = "localhost";
-        UMask = "0077";
-        Restart = "on-failure";
-        RestartSec = "10s";
+      services = {
+        bookorbit = lib.mkIf native {
+          environment.BOOKORBIT_SOULSEEK_SOCKET = socket;
+          wants = [ "bookorbit-soulseek-worker.socket" ];
+          after = [ "bookorbit-soulseek-worker.socket" ];
+        };
+        bookorbit-soulseek-worker = lib.mkIf native {
+          description = "Private BookOrbit Soulseek search and transfer worker";
+          requires = [ "bookorbit-soulseek-worker.socket" ];
+          after = [ "bookorbit-soulseek-worker.socket" ];
+          environment = {
+            SLSKD_PORT = toString cfg.slskdPort;
+            BATCH_ROOT = "/run/bookorbit-soulseek-worker/batches";
+          };
+          serviceConfig = sandbox "bookorbit-soulseek-worker";
+        };
+        bookorbit-soulseek = lib.mkIf cfg.enable {
+          description = "BookOrbit Soulseek request companion";
+          after = [ "bookorbit.service" ];
+          wantedBy = [ "multi-user.target" ];
+          environment = {
+            PORT = toString cfg.port;
+            BOOKORBIT_PORT = toString server.environment.PORT;
+            SLSKD_PORT = toString cfg.slskdPort;
+            BATCH_ROOT = "/run/bookorbit-soulseek/batches";
+          };
+          serviceConfig = sandbox "bookorbit-soulseek";
+        };
       };
     };
   };
