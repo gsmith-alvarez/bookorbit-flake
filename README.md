@@ -115,6 +115,26 @@ services.bookorbit.integrations = {
 
 Both use `category = "bookorbit"` by default. Match this to the BookOrbit side. Prepare writable directories and shared access first. qBittorrent merges `categories.json` before startup; override `configDirectory` for a custom profile. SABnzbd repairs and unpacks before import. Don't declare the same category twice. For an existing local `shelfmark.service`, set `integrations.shelfmark.enable` and `integrations.shelfmark.configDirectory` to seed missing dock, audiobook and URL settings without replacing existing choices.
 
+## Soulseek companion
+
+This optional private browser app fills an approved request from a local slskd instance. It is **not** an in-app indexer: BookOrbit never fetches private download URLs. Search and preview do not enqueue anything. The app uses slskd's batch API and BookOrbit's native request upload, so imports follow the same destination and verification rules as manual uploads.
+
+```nix
+services.bookorbit.soulseek = {
+  enable = true;
+  apiKeyFile = "/run/keys/slskd"; # runtime file, raw slskd read/write key
+  downloads = "/srv/slskd/complete"; # slskd's completed directory
+  slskdPort = 5030;
+  port = 6062;
+};
+```
+
+Use slskd 0.26.2 with normal destination handling (not the literal `{}` subdirectory override). Create `bookorbit` inside the completed directory, writable by slskd and readable by the service. If needed set `systemd.services.bookorbit-soulseek.serviceConfig.SupplementaryGroups` to a shared group. Make both APIs reachable on loopback; a local proxy into a VPN namespace works. Serve the companion at `/` through a **private HTTPS** proxy to `127.0.0.1:6062` or an SSH tunnel. Never expose this to the public internet.
+
+1. Create a dedicated **Read and write** BookOrbit API key with **Manage book requests** only. This is separate from `apiKeyFile`. Enter it at sign-in. The key stays in memory, including during any active upload, never in persistent job records.
+2. Choose an approved, searching or failed request with a destination. Review the query before searching: it is shared with Soulseek. Use only authorized sources. Select **View files** to check the edition and track list, then **Queue download**. Multi-track audio is grouped by peer, folder and format; check that all parts were returned. Each M4B is offered separately.
+3. Once every file in the batch succeeds, choose **Send to BookOrbit**. Check the request for the final import result. A competing grab can still win before upload. Interrupted uploads can resume while their original BookOrbit manifest is active. **Dismiss** forgets the local job only. Clean up the matching `bookorbit/<batch-id>` directory after verifying your import. The companion never deletes or scans other download folders.
+
 ## Indexers and request policy
 
 Each `plugins.<slug>.enable` defaults to false. Plugins execute **inside the server** with its filesystem and credential access. Review code and use only sources you are entitled to access.

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BookOrbit / Soulseek</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>BookOrbit <span>/</span> Soulseek</h1>
+    <button id="logout" hidden>Sign out</button>
+  </header>
+  <main>
+    <noscript>Enable JavaScript to use the companion.</noscript>
+    <form id="login" class="panel" autocomplete="off" method="post">
+      <p class="label">Private companion</p>
+      <h2>Connect to BookOrbit</h2>
+      <p>Use a write API key with the <strong>Manage book requests</strong> permission.</p>
+      <label for="key">BookOrbit API key</label>
+      <input type="password" id="key" required autocomplete="off" spellcheck="false">
+      <button class="primary">Sign in</button>
+      <p class="small">Sign out or reload to clear the key from this tab. Active uploads keep it in memory until they finish.</p>
+      <p id="login-error" role="alert"></p>
+    </form>
+    <div id="workspace" hidden>
+      <div class="row">
+        <h2 tabindex="-1" id="heading">Approved requests</h2>
+        <button id="refresh">Refresh</button>
+      </div>
+      <p id="refresh-error" role="alert"></p>
+      <div class="layout">
+        <section class="panel" aria-label="Find files">
+          <form id="search" method="post" autocomplete="off">
+            <label for="request">Book request</label>
+            <select id="request" required></select>
+            <p id="details"></p>
+            <label for="query">Search terms</label>
+            <div class="controls">
+              <input id="query" required aria-describedby="privacy">
+              <button class="primary">Search Soulseek</button>
+            </div>
+            <p class="small" id="privacy">Searching shares these terms with the Soulseek network. Only request files you have permission to download.</p>
+          </form>
+          <p id="search-status" role="status"></p>
+          <p id="search-error" role="alert"></p>
+          <ul id="results"></ul>
+        </section>
+        <section class="panel" aria-labelledby="transfer-title">
+          <h3 id="transfer-title">Transfers</h3>
+          <p class="small">When a download is ready, send it to BookOrbit for verification. Sending does not guarantee import.</p>
+          <p id="jobs-error" role="alert"></p>
+          <p id="empty">No transfers yet.</p>
+          <ul id="jobs"></ul>
+        </section>
+      </div>
+    </div>
+  </main>
+  <dialog id="review" aria-labelledby="review-title">
+    <p class="label" id="review-step"></p>
+    <h2 id="review-title"></h2>
+    <p id="summary"></p>
+    <ul id="files"></ul>
+    <p id="review-error" role="alert"></p>
+    <div class="controls">
+      <button id="cancel" autofocus>Cancel</button>
+      <button id="confirm" class="primary"></button>
+    </div>
+  </dialog>
+</body>
+</html>

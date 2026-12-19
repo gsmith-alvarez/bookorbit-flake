@@ -2,6 +2,7 @@
   pkgs,
   bookorbit,
   plugins,
+  python,
   ...
 }:
 let
@@ -15,11 +16,15 @@ pkgs.runCommand "bookorbit-integration"
   {
     nativeBuildInputs = [
       pkgs.nodejs_24
+      pkgs.ffmpeg-headless
       postgres
     ];
   }
   ''
     PYTHONPATH=${../scripts} ${pkgs.python3}/bin/python3 ${./check-library.py}
+    node --check ${../soulseek/static/app.js}
+    export PYTHONPATH=${../soulseek}
+    ${python}/bin/python3 ${./check-slskd.py}
 
     export APP_DATA_PATH="$TMPDIR/data"
     ${installPlugins}
@@ -77,5 +82,6 @@ pkgs.runCommand "bookorbit-integration"
       tail -20 "$TMPDIR/server.log"; exit 1;
     }
     ${pkgs.python3}/bin/python3 ${./check-clients.py} ${../scripts/connections.py}
+    ${python}/bin/python3 ${./check-upload.py}
     touch "$out"
   ''

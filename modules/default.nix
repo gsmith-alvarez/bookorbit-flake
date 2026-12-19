@@ -1,4 +1,8 @@
-{ bookorbit, plugins }:
+{
+  bookorbit,
+  plugins,
+  companion,
+}:
 {
   config,
   lib,
@@ -58,6 +62,7 @@ in
     ./connections.nix
     ./integrations.nix
     ./bootstrap.nix
+    (import ./soulseek.nix { inherit companion; })
   ];
 
   options.services.bookorbit = {

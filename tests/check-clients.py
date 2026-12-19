@@ -25,6 +25,9 @@ key = api('api-keys', dict(name='connections', access='write', permissions=['man
           Authorization='Bearer ' + token)['token']
 credentials = Path(os.environ['CREDENTIALS_DIRECTORY'])
 (credentials / 'api-key').write_text(key)
+requests_key = api('api-keys', dict(name='requests', access='write', permissions=['manage_book_requests']),
+                   Authorization='Bearer ' + token)['token']
+(credentials / 'requests-key').write_text(requests_key)
 (credentials / 'client-1').write_text(secrets.token_hex(16))
 config = credentials / 'clients.json'
 command = [sys.executable, sys.argv[1], os.environ['PORT'], config]

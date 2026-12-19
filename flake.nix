@@ -9,16 +9,24 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (import ./pkgs { inherit pkgs; }) bookorbit plugins;
+      python = pkgs.python3.withPackages (ps: [
+        ps.flask
+        ps.waitress
+      ]);
+      companion = pkgs.writeShellScriptBin "bookorbit-soulseek" ''
+        exec ${python}/bin/python3 ${./soulseek}/app.py
+      '';
       outputs = {
         inherit bookorbit;
         bookorbit-library = tools.library;
         bookorbit-downloads = tools.downloads;
+        bookorbit-soulseek = companion;
       }
       // plugins;
       tools = import ./scripts { inherit pkgs; };
     in
     {
-      nixosModules.default = import ./modules { inherit bookorbit plugins; };
+      nixosModules.default = import ./modules { inherit bookorbit plugins companion; };
       nixosModules.cache = {
         nix.settings = {
           extra-substituters = [
@@ -32,7 +40,14 @@
         cache = pkgs.linkFarm "bookorbit-cache" outputs;
       };
       checks.${system} = {
-        integration = import ./tests { inherit pkgs bookorbit plugins; };
+        integration = import ./tests {
+          inherit
+            pkgs
+            bookorbit
+            plugins
+            python
+            ;
+        };
         module =
           let
             host = nixpkgs.lib.nixosSystem {
@@ -74,6 +89,11 @@
                         };
                       };
                       readAloud.enable = true;
+                      soulseek = {
+                        enable = true;
+                        apiKeyFile = "/run/keys/slskd";
+                        downloads = "/srv/downloads";
+                      };
                     };
                     qbittorrent.enable = true;
                     sabnzbd.enable = true;
@@ -92,6 +112,7 @@
               "bookorbit-read-aloud-worker.service"
               "bookorbit-bootstrap.service"
               "bookorbit-connections.service"
+              "bookorbit-soulseek.service"
               "qbittorrent.service"
               "sabnzbd.service"
             ] (name: units.${name}.unit)
