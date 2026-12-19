@@ -2,7 +2,13 @@
   "bookorbit": {
     "version": "3.13.0",
     "hash": "sha256-FTniqwipCsim+AF0cT5dPvKsUFPldui66FW6X4Oh1S0=",
-    "pnpmHash": "sha256-5J3axHZsGDFgnaJ31Nw50bW/byM92DkUZOGdkd6nAIM="
+    "pnpmHash": "sha256-5J3axHZsGDFgnaJ31Nw50bW/byM92DkUZOGdkd6nAIM=",
+    "fallback": {
+      "pullRequest": 600080,
+      "untilVersion": "3.13.0",
+      "rev": "1088aff1903802173a67f563223231948604cb89",
+      "hash": "sha256-1n2wXWsidteZoyYffZPhK3Uaqn4kByn5HYLMSY8eSUg="
+    }
   },
   "plugins": {
     "audiobookbay": {

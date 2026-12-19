@@ -5,17 +5,24 @@
 let
   nodejs = pkgs.nodejs_24;
   app = pins.bookorbit;
-  # Nixpkgs PR #600080 adds pnpm 12 and the 3.13 build order.
+  src = pkgs.fetchFromGitHub {
+    owner = "bookorbit";
+    repo = "bookorbit";
+    tag = "v${app.version}";
+    inherit (app) hash;
+  };
+  # The pnpm 12 build order is needed even if BookOrbit advances before nixpkgs.
+  fallback = app.fallback or null;
   recipe =
-    if pkgs.bookorbit.version == app.version then
-      pkgs.bookorbit.override
-    else
+    if fallback != null && pkgs.lib.versionOlder pkgs.bookorbit.version fallback.untilVersion then
       pkgs.callPackage (
         builtins.fetchurl {
-          url = "https://raw.githubusercontent.com/NixOS/nixpkgs/1088aff1903802173a67f563223231948604cb89/pkgs/by-name/bo/bookorbit/package.nix";
-          sha256 = "sha256-1n2wXWsidteZoyYffZPhK3Uaqn4kByn5HYLMSY8eSUg=";
+          url = "https://raw.githubusercontent.com/NixOS/nixpkgs/${fallback.rev}/pkgs/by-name/bo/bookorbit/package.nix";
+          sha256 = fallback.hash;
         }
-      );
+      )
+    else
+      pkgs.bookorbit.override;
 
   indexer =
     name: pin:
@@ -39,10 +46,12 @@ in
   bookorbit =
     (recipe {
       inherit nodejs;
-      fetchFromGitHub = args: pkgs.fetchFromGitHub (args // { inherit (app) hash; });
       fetchPnpmDeps = args: pkgs.fetchPnpmDeps (args // { hash = app.pnpmHash; });
     }).overrideAttrs
-      { inherit (app) version; };
+      {
+        inherit src;
+        inherit (app) version;
+      };
 
   plugins = builtins.mapAttrs indexer pins.plugins // {
     project-gutenberg = pkgs.runCommand "bookorbit-project-gutenberg" { } ''

@@ -15,27 +15,30 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     outputs:
-      pins: ${{ steps.refresh.outputs.pins }}
+      proposal: ${{ steps.check.outputs.proposal }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - id: refresh
-        run: |
-          before=$(jq -c . pkgs/pins.json)
-          python3 scripts/update.py
-          after=$(jq -c . pkgs/pins.json)
-          if [[ "$after" != "$before" ]]; then
-            echo "pins=$after" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Refresh nixpkgs, recipe, server and indexers
+        run: python3 scripts/update.py
       # A PR opened with GITHUB_TOKEN need not trigger a separate CI run.
-      - if: steps.refresh.outputs.pins != ''
-        run: nix flake check --print-build-logs
+      - name: Check and build changed pins before proposing them
+        id: check
+        run: |
+          changes=$(git diff --name-only HEAD -- flake.lock pkgs/pins.json)
+          if [[ -z "$changes" ]]; then
+            exit 0
+          fi
+          nix flake check --print-build-logs
+          nix build --no-link .#cache
+          proposal=$(jq -cs '{pins: .[0], lock: .[1]}' pkgs/pins.json flake.lock)
+          echo "proposal=$proposal" >> "$GITHUB_OUTPUT"
 
   propose:
     needs: update
-    if: needs.update.outputs.pins != ''
+    if: needs.update.outputs.proposal != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -44,16 +47,20 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Restore only the checked JSON pins
+      - name: Restore only the checked JSON files
         env:
-          PINS: ${{ needs.update.outputs.pins }}
-        run: jq . <<< "$PINS" > pkgs/pins.json
+          PROPOSAL: ${{ needs.update.outputs.proposal }}
+        run: |
+          jq -e '.pins' <<< "$PROPOSAL" > pkgs/pins.json
+          jq -e '.lock' <<< "$PROPOSAL" > flake.lock
       - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         with:
           branch: automation/upstream-pins
-          add-paths: pkgs/pins.json
-          commit-message: Refresh BookOrbit and indexer pins
-          title: Refresh BookOrbit and indexer pins
+          add-paths: |
+            pkgs/pins.json
+            flake.lock
+          commit-message: Refresh nixpkgs, BookOrbit and indexer pins
+          title: Refresh nixpkgs, BookOrbit and indexer pins
           body: |
-            Review the changed upstream releases and plugin code before merging.
-            [Flake check and update log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            Review the nixpkgs lock, recipe, upstream releases and plugin code before merging.
+            [Flake check, cache build and update log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
