@@ -1,0 +1,45 @@
+{
+  "bookorbit": {
+    "version": "3.13.0",
+    "hash": "sha256-FTniqwipCsim+AF0cT5dPvKsUFPldui66FW6X4Oh1S0=",
+    "pnpmHash": "sha256-5J3axHZsGDFgnaJ31Nw50bW/byM92DkUZOGdkd6nAIM="
+  },
+  "plugins": {
+    "audiobookbay": {
+      "owner": "MichelfrancisBustillos",
+      "repo": "bookorbit-audiobookbay",
+      "directory": ".",
+      "fixture": "test.mjs",
+      "version": "1.0.1",
+      "rev": "983258f63e5f7e749c1c5046cb77eda82d584225",
+      "hash": "sha256-R9X/xIAfy6m9gJM/XQpuy6AfnRpKO3FHgZKB81zBvmE="
+    },
+    "libgen": {
+      "owner": "orbit-plugins",
+      "repo": "bookorbit-plugins-extra",
+      "directory": "indexers/libgen",
+      "fixture": "verify.mjs",
+      "version": "2.3.0",
+      "rev": "cd36dff78b6ea96dd6817fb699fd20561d658330",
+      "hash": "sha256-SNAHAE4DGFV4P3eatxSIAaqDauOMB2CCxSULx7CeBmY="
+    },
+    "librivox": {
+      "owner": "orbit-plugins",
+      "repo": "bookorbit-open-plugins",
+      "directory": "indexers/librivox",
+      "fixture": "verify.mjs",
+      "version": "1.1.0",
+      "rev": "e0128a637ec2ccf2b36353e0e21ca2af8abbeb1c",
+      "hash": "sha256-ZJc0BntMk85+p7G2qCuSsFfLca5BlpieL8wDXcj8Z3o="
+    },
+    "standard-ebooks": {
+      "owner": "norbsmaq",
+      "repo": "bookorbit-standard-ebooks",
+      "directory": ".",
+      "fixture": "test/run.mjs",
+      "version": "1.1.2",
+      "rev": "da4de1803f92fca05da4811c0452b5a6d17f1825",
+      "hash": "sha256-tdC6GG19rzfYHJvRi3XnJBa7DsCtPWnfaNS4iYUlgNo="
+    }
+  }
+}
