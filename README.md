@@ -177,6 +177,30 @@ Automation is off by default. It reapplies configured `book_request_*` settings 
 
 `readAloud.enable` starts the local alignment worker on `readAloud.port` (8787). To create subject-based shelves set `subjectsFile` to JSON such as `{"History":"History"}` and use `bookorbit-library scopes --dry-run` for shared Smart Scopes or `bookorbit-library collections --dry-run` for private static collections. Standalone: `nix run .#bookorbit-library -- libraries --books /srv/ebooks --url https://books.example.org --dry-run`.
 
+## Metadata providers
+
+These are optional **metadata** sources, not download indexers. They share one loopback-only service and require no API keys.
+
+```nix
+services.bookorbit.metadataProviders = {
+  audioSilo.enable = true;
+  crossref.enable = true;
+  crossref.openAlex = true; # optional DOI-based subjects
+  openStax.enable = true;
+  port = 6063;
+};
+```
+
+With local `registerSources`, find them in **Settings → Metadata → Providers → External**. Otherwise add `http://127.0.0.1:6063/<slug>` for each enabled provider, allow private addresses for that entry, test and enable. Use **Edit Metadata → Search** to compare results. Registration preserves disabled entries and does not rewrite field rules or refresh your collection. For automatic enrichment add the provider only to the desired **Metadata → Field Rules**. Disable it there and in External before removing its Nix option.
+
+| Slug | How to choose a match | What leaves the server |
+| --- | --- | --- |
+| `audiosilo-recordings` | [AudioSilo](https://meta.audiosilo.app) lists narrations separately. Check narrator, publisher and duration. Refresh keeps the recording, not just the work. | Title or ISBN and work IDs |
+| `crossref-books` | [Crossref](https://www.crossref.org/) publisher records. Search by ISBN or paste a DOI in the title field. Edition numbers, when deposited, appear in the subtitle. Optional [OpenAlex](https://openalex.org/) topics appear as genres. | Title and author, ISBN or DOI to Crossref; only DOIs to OpenAlex |
+| `openstax` | [OpenStax](https://openstax.org/) textbooks. Include volume or edition in the title, or use the digital or print ISBN. | Catalogue requests only; searches are local |
+
+An invalid or mismatched ISBN does not fall back to a title search. Clear it to search by title instead. The OpenStax catalogue refreshes on demand after a day. If OpenAlex limits anonymous requests, Crossref still returns its own metadata.
+
 ## Signed binaries and updates
 
 The small optional module `inputs.bookorbit.nixosModules.cache` adds [the GitHub Releases cache](https://github.com/gsmith-alvarez/bookorbit-flake/releases/tag/nix-cache) and its [public key](cache-public-key) to Nix. **Only import it if you trust this publisher for store paths system-wide.** For the first build, configure and activate the cache before enabling BookOrbit, or use this one-command alternative as a trusted Nix user:

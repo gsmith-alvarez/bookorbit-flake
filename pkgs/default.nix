@@ -54,6 +54,7 @@ in
         patches = [
           ./soulseek-transfer.patch
           ./soulseek-ranking.patch
+          ./metadata-editions.patch
         ];
         postPatch = ''
           cp ${./soulseek-transfer.ts} server/src/modules/book-request/fulfillment/soulseek-transfer.ts

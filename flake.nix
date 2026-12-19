@@ -22,17 +22,28 @@
           exec ${python}/bin/python3 ${./soulseek}/worker.py
         ''} "$out/bin/bookorbit-soulseek-worker"
       '';
+      metadata = pkgs.writeShellScriptBin "bookorbit-metadata" ''
+        exec ${python}/bin/python3 ${./metadata}/server.py "$@"
+      '';
       outputs = {
         inherit bookorbit;
         bookorbit-library = tools.library;
         bookorbit-downloads = tools.downloads;
         bookorbit-soulseek = companion;
+        bookorbit-metadata = metadata;
       }
       // plugins;
       tools = import ./scripts { inherit pkgs; };
     in
     {
-      nixosModules.default = import ./modules { inherit bookorbit plugins companion; };
+      nixosModules.default = import ./modules {
+        inherit
+          bookorbit
+          plugins
+          companion
+          metadata
+          ;
+      };
       nixosModules.cache = {
         nix.settings = {
           extra-substituters = [
@@ -52,6 +63,7 @@
             bookorbit
             plugins
             python
+            metadata
             ;
         };
         module =
@@ -72,6 +84,12 @@
                       generateSecrets = true;
                       plugins = builtins.mapAttrs (_: _: { enable = true; }) plugins;
                       automation.enable = true;
+                      metadataProviders = {
+                        audioSilo.enable = true;
+                        crossref.enable = true;
+                        crossref.openAlex = true;
+                        openStax.enable = true;
+                      };
                       integrations.qbittorrent = {
                         enable = true;
                         directory = "/srv/torrents/books";
@@ -113,6 +131,7 @@
             nixpkgs.lib.genAttrs [
               "bookorbit.service"
               "bookorbit-migrate.service"
+              "bookorbit-metadata.service"
               "bookorbit-gutenberg.service"
               "bookorbit-gutenberg.timer"
               "bookorbit-read-aloud-worker.service"

@@ -2,6 +2,7 @@
   bookorbit,
   plugins,
   companion,
+  metadata,
 }:
 {
   config,
@@ -63,6 +64,7 @@ in
     ./integrations.nix
     ./bootstrap.nix
     (import ./soulseek.nix { inherit companion; })
+    (import ./metadata.nix { inherit metadata; })
   ];
 
   options.services.bookorbit = {
@@ -90,7 +92,7 @@ in
       type = types.bool;
       default = localDatabase;
       defaultText = lib.literalExpression ''cfg.createDatabaseLocally && cfg.user == "bookorbit"'';
-      description = "Seed enabled indexers in the native local PostgreSQL database, preserving existing sources.";
+      description = "Register enabled indexers and metadata providers in native local PostgreSQL, preserving disabled sources.";
     };
     libraryRoot = directory "Default parent for library folders and Book Dock; no folders are moved." null;
     paths = {

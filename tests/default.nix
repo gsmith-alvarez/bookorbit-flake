@@ -3,6 +3,7 @@
   bookorbit,
   plugins,
   python,
+  metadata,
   ...
 }:
 let
@@ -22,6 +23,7 @@ pkgs.runCommand "bookorbit-integration"
   }
   ''
     PYTHONPATH=${../scripts} ${pkgs.python3}/bin/python3 ${./check-library.py}
+    PYTHONPATH=${../metadata} ${python}/bin/python3 ${./check-metadata.py}
     node --check ${../soulseek/static/app.js}
     export PYTHONPATH=${../soulseek}
     ${python}/bin/python3 ${./check-slskd.py}
@@ -61,6 +63,20 @@ pkgs.runCommand "bookorbit-integration"
     SQL
     export DATABASE_URL="postgresql:///bookorbit?user=bookorbit&host=$PGHOST"
     ${bookorbit}/bin/bookorbit-migrate
+    providers=$(${metadata}/bin/bookorbit-metadata --port 16063 --openalex audiosilo-recordings openstax crossref-books --manifest)
+    psql -X -v ON_ERROR_STOP=1 -U bookorbit -d bookorbit \
+      --set=providers="$providers" --set=register=${../scripts/metadata.sql} <<'SQL'
+    \i :register
+    UPDATE metadata_http_providers SET enabled=false WHERE key='openstax';
+    UPDATE metadata_http_providers SET base_url='https://example.org/special' WHERE key='crossref-books';
+    \i :register
+    DO $$
+    BEGIN
+      ASSERT (SELECT count(*)=3 AND bool_and(allow_private_address AND info->>'key'=key) FROM metadata_http_providers);
+      ASSERT (SELECT NOT enabled FROM metadata_http_providers WHERE key='openstax');
+      ASSERT (SELECT base_url='https://example.org/special' FROM metadata_http_providers WHERE key='crossref-books');
+    END $$;
+    SQL
     psql -X -v ON_ERROR_STOP=1 -U bookorbit -d bookorbit \
       --set=books="/media/My Books" --set=audiobooks="/mnt/Spoken Word" \
       --set=librivoxTier=false \

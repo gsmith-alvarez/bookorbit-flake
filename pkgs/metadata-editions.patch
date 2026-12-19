@@ -1,0 +1,60 @@
+--- a/server/src/modules/metadata-fetch/metadata-fetch.service.ts
++++ b/server/src/modules/metadata-fetch/metadata-fetch.service.ts
+@@ -1,3 +1,4 @@
++import { canonicalIsbn13 } from '../../common/text-match/isbn-normalize';
+ import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
+ import { ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+ import {
+@@ -260,8 +261,14 @@
+   private async fetchFromProvider(run: ProviderRun): Promise<RankedCandidate[]> {
+     const { provider, params } = run;
+     const existingProviderId = params.existingProviderIds?.[provider.key];
+-    if (isIdentifiable(provider) && existingProviderId) {
++    const editionScoped = provider.source === 'external' &&
++      ['audiosilo-recordings', 'crossref-books', 'openstax'].includes(provider.key);
++    const newQuery = editionScoped && params.titleIsExplicitQuery && !params.existingProviderIdsOnly;
++    if (isIdentifiable(provider) && existingProviderId && !newQuery) {
+       const lookup = await run.lookup(existingProviderId, params);
++      // An unavailable recording or edition must not be replaced by the first title hit.
++      if (editionScoped && (lookup.value?.providerId !== existingProviderId ||
++          (params.isbn && canonicalIsbn13(params.isbn) !== lookup.value.isbn13))) return [];
+       if (lookup.value) {
+         const rankedLookup =
+           params.preferStoredAudibleId && provider.key === MetadataProviderKey.AUDIBLE
+@@ -269,7 +276,7 @@
+             : filterAndRank([lookup.value], params, 1);
+         if (rankedLookup.length > 0) return withCacheInfo(rankedLookup, lookup);
+       }
+-      if (lookup.stopped || params.existingProviderIdsOnly) return [];
++      if (editionScoped || lookup.stopped || params.existingProviderIdsOnly) return [];
+     }
+ 
+     if (params.existingProviderIdsOnly) {
+@@ -278,17 +285,25 @@
+       return withCacheInfo(filterAndRank(found.value ?? [], params, 1), found);
+     }
+ 
+-    return this.searchAndRankProvider(run);
++    return this.searchAndRankProvider(run, editionScoped);
+   }
+ 
+-  private async searchAndRankProvider(run: ProviderRun): Promise<RankedCandidate[]> {
++  private async searchAndRankProvider(run: ProviderRun, editionScoped: boolean): Promise<RankedCandidate[]> {
+     const { params } = run;
+     const limit = params.resultsPerProvider;
+     const primary = await run.search(params);
++    if (editionScoped && String(run.provider.key) === 'crossref-books' && params.title) {
++      // A DOI names an edition, but never resembles its title in the fuzzy ranker.
++      const doi = params.title.toLowerCase().replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/, '');
++      if (/^10\.\d{4,9}\//.test(doi)) {
++        return withCacheInfo((primary.value ?? []).filter((c) => c.providerId?.startsWith(`${doi}|`)), primary);
++      }
++    }
+     const primaryRanked = filterAndRank(primary.value ?? [], params, limit);
+     if (primaryRanked.length > 0 || primary.stopped) return withCacheInfo(primaryRanked, primary);
+ 
+     const hasIsbn = hasText(params.isbn);
++    if (editionScoped && hasIsbn) return [];
+     const hasFallbackTerms = hasText(params.title) || hasText(params.author);
+     if (hasIsbn && hasFallbackTerms) {
+       const fallbackParams: MetadataSearchParams = { ...params, isbn: undefined };
