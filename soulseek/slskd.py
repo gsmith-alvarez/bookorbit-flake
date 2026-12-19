@@ -51,14 +51,22 @@ def candidates(responses, medium):
 
 def search(api, query, medium):
     sid = str(uuid4())
-    api.post('/searches', {'id': sid, 'searchText': query, 'searchTimeout': 5,
+    # slskd 0.26.2 passes this directly to Soulseek.NET in milliseconds.
+    api.post('/searches', {'id': sid, 'searchText': query, 'searchTimeout': 5000,
                            'responseLimit': 100, 'fileLimit': 3000, 'filterResponses': True})
-    for _ in range(12):
+    # The idle timeout resets on each response. Stop only our own search
+    # at the wall-clock limit; slskd persists files after the final state.
+    for elapsed in range(1, 16):
         time.sleep(1)
-        search = api.get(f'/searches/{sid}')
-        if search.get('isComplete') or 'Completed' in search.get('state', ''):
-            break
-    return candidates(api.get(f'/searches/{sid}/responses'), medium)
+        result = api.get(f'/searches/{sid}?includeResponses=true')
+        if result['isComplete']:
+            if 'errored' in result['state'].lower():
+                raise Problem('slskd could not complete the search.', 502)
+            if result['responses'] or not result['responseCount']:
+                return candidates(result['responses'], medium)
+        elif elapsed == 12:
+            api.send('PUT', f'/searches/{sid}')
+    raise Problem('slskd did not finalize search results in time.', 504)
 
 
 def enqueue(api, batch_id, candidate):
