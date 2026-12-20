@@ -1,4 +1,4 @@
-{ companion }:
+{ worker, companion }:
 { config, lib, ... }:
 let
   server = config.services.bookorbit;
@@ -9,8 +9,8 @@ let
   );
   native = server.plugins.soulseek.enable;
   socket = "/run/bookorbit-soulseek-worker.sock";
-  sandbox = name: {
-    ExecStart = lib.getExe' companion name;
+  sandbox = name: pkg: {
+    ExecStart = lib.getExe pkg;
     LoadCredential = "slskd:${cfg.apiKeyFile}";
     DynamicUser = true;
     StateDirectory = name;
@@ -60,6 +60,9 @@ in
     };
   };
   config = lib.mkIf (server.enable && (cfg.enable || native)) {
+    warnings = lib.optionals cfg.enable [
+      "services.bookorbit.soulseek.enable is deprecated; use native BookOrbit Requests with services.bookorbit.plugins.soulseek.enable = true instead."
+    ];
     assertions = [
       {
         assertion =
@@ -99,7 +102,7 @@ in
             SLSKD_PORT = toString cfg.slskdPort;
             BATCH_ROOT = "/run/bookorbit-soulseek-worker/batches";
           };
-          serviceConfig = sandbox "bookorbit-soulseek-worker";
+          serviceConfig = sandbox "bookorbit-soulseek-worker" worker;
         };
         bookorbit-soulseek = lib.mkIf cfg.enable {
           description = "BookOrbit Soulseek request companion";
@@ -111,7 +114,7 @@ in
             SLSKD_PORT = toString cfg.slskdPort;
             BATCH_ROOT = "/run/bookorbit-soulseek/batches";
           };
-          serviceConfig = sandbox "bookorbit-soulseek";
+          serviceConfig = sandbox "bookorbit-soulseek" companion;
         };
       };
     };

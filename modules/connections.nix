@@ -27,8 +27,16 @@ let
       };
     }
   );
+  modeType = types.enum [
+    "managed"
+    "seed"
+    "unmanaged"
+  ];
   client = types.submodule {
     options = {
+      mode =
+        field (types.nullOr modeType) null
+          "Optional per-client ownership mode override; null inherits connections.mode.";
       adapterType = mkOption {
         type = types.enum [
           "qbittorrent"
@@ -68,15 +76,19 @@ let
   };
   entries = lib.mapAttrsToList (name: value: { inherit name; } // value) clients;
   credential = i: "client-${toString i}";
-  payload = lib.imap0 (
-    i: entry:
-    lib.filterAttrs (_: value: value != null) (removeAttrs entry [ "passwordFile" ])
-    // lib.optionalAttrs (entry.passwordFile != null) { credential = credential i; }
-  ) entries;
+  payload = {
+    inherit (cfg.connections) mode;
+    clients = lib.imap0 (
+      i: entry:
+      lib.filterAttrs (_: value: value != null) (removeAttrs entry [ "passwordFile" ])
+      // lib.optionalAttrs (entry.passwordFile != null) { credential = credential i; }
+    ) entries;
+  };
   configFile = pkgs.writeText "bookorbit-clients.json" (builtins.toJSON payload);
 in
 {
   options.services.bookorbit.connections = {
+    mode = field modeType "managed" "Default ownership mode for declared download clients.";
     apiKeyFile =
       field (types.nullOr runtimeFile) null
         "Runtime file with a BookOrbit write key granted Manage app settings.";
