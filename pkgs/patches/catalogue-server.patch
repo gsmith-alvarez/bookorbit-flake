@@ -1,0 +1,226 @@
+--- a/packages/plugin-api/src/index.ts
++++ b/packages/plugin-api/src/index.ts
+@@ -313,7 +313,9 @@
+   baseUrlHint?: string;
+   settingsFields?: readonly PluginSettingsField[];
+ 
+-  search(query: PluginReleaseQuery, config: PluginIndexerConfig, host: PluginHost, signal: AbortSignal): Promise<PluginReleaseCandidate[]>;
++  /** Manual catalogue lookups are mutually exclusive with release search and delivery. */
++  searchCatalogue?(query: PluginReleaseQuery, signal: AbortSignal): Promise<unknown[]>;
++  search?(query: PluginReleaseQuery, config: PluginIndexerConfig, host: PluginHost, signal: AbortSignal): Promise<PluginReleaseCandidate[]>;
+   test(config: PluginIndexerConfig, host: PluginHost): Promise<PluginTestResult>;
+   /** A source whose download link is credentialed and must be fetched with its own session. */
+   fetchTorrentFile?(release: PluginReleaseCandidate, config: PluginIndexerConfig, host: PluginHost): Promise<Uint8Array>;
+--- a/packages/types/src/indexer.ts
++++ b/packages/types/src/indexer.ts
+@@ -535,6 +535,8 @@
+   ok: boolean;
+   /** Releases this indexer contributed after the hard filters. */
+   count: number;
++  /** Search-only matches, never included in the downloadable release count. */
++  catalogueCount?: number;
+   /** Releases it returned that the hard filters dropped, so an empty list stays explainable. */
+   filtered: number;
+   /** The one query this indexer executed. Omitted only when no matching adapter was installed. */
+@@ -578,7 +580,22 @@
+   preferredFormats?: string[];
+ }
+ 
++/** A catalogue observation has no release identity or transfer capability. */
++export interface CatalogueHit {
++  indexerName: string;
++  title: string;
++  author: string;
++  year: string;
++  language: string;
++  format: string;
++  source: string;
++  seeders?: number | null;
++  leechers: number | null;
++  checkedAt: string | null;
++}
++
+ export interface ReleaseSearchResult {
++  catalogue?: CatalogueHit[];
+   releases: ReleaseCandidateItem[];
+   criteria: ReleaseSearchCriteria;
+   /** One entry per indexer that was actually searched, including the ones that failed. */
+--- a/server/src/modules/book-request/indexers/plugins/plugin-host.ts
++++ b/server/src/modules/book-request/indexers/plugins/plugin-host.ts
+@@ -10,7 +10,7 @@
+   PluginSearchFailure,
+ } from '@bookorbit/plugin-api';
+ import { isBookRequestMediaKind } from '@bookorbit/types';
+-import type { BookRequestMediaKind, IndexerAccountStatus, IndexerAdapterType, IndexerSettingsField, ReleaseAudioInfo } from '@bookorbit/types';
++import type { BookRequestMediaKind, CatalogueHit, IndexerAccountStatus, IndexerAdapterType, IndexerSettingsField, ReleaseAudioInfo } from '@bookorbit/types';
+ 
+ import { boundedResponse } from '../../../../common/utils/bounded-response';
+ import { sanitizeLogValue } from '../../../../common/utils/log-sanitize.utils';
+@@ -116,14 +116,38 @@
+     this.logger = new Logger(`plugin:${plugin.type}`);
+   }
+ 
++  async searchCatalogue(query: ReleaseQuery, config: ResolvedIndexerConfig, signal: AbortSignal): Promise<CatalogueHit[]> {
++    const search = this.plugin.searchCatalogue;
++    if (!search) throw new IndexerSearchException('error', 'Not a catalogue');
++    const rows = await this.guard(config, () => withDeadline(search.call(this.plugin, toPluginQuery(query), signal), signal));
++    if (!Array.isArray(rows)) throw new IndexerSearchException('error', 'Invalid catalogue response');
++    const field = (value: unknown) => text(value, MAX_PLUGIN_TEXT_LENGTH) ?? '';
++    const hits: CatalogueHit[] = [];
++    for (const row of rows.slice(0, Math.min(40, query.limit))) {
++      if (!row || typeof row !== 'object') continue;
++      const hit = row as Partial<CatalogueHit>;
++      const title = field(hit.title);
++      if (!title) continue;
++      const checked = Date.parse(field(hit.checkedAt));
++      hits.push({
++        indexerName: config.name, title, author: field(hit.author), year: field(hit.year), language: field(hit.language),
++        format: field(hit.format), source: field(hit.source), leechers: finite(hit.leechers),
++        ...(hit.seeders !== undefined ? { seeders: finite(hit.seeders) } : {}),
++        checkedAt: Number.isFinite(checked) ? new Date(checked).toISOString() : null,
++      });
++    }
++    return hits;
++  }
++
+   async search(query: ReleaseQuery, config: ResolvedIndexerConfig, signal: AbortSignal): Promise<ReleaseCandidate[]> {
++    if (!this.plugin.search) throw new IndexerSearchException('error', 'Catalogue entries cannot be grabbed');
+     const found = await this.guard(config, () =>
+       // Raced rather than handed the signal and trusted with it. A plugin can only check a signal
+       // between its own requests, so one awaiting a promise that never settles holds its slot in
+       // the search pool for as long as the process lives and `Promise.all` over the indexers never
+       // resolves - the deadline reaches the fetches inside it and nothing else. The signal's own
+       // `TimeoutError` is what rejects, which `guard` already reports as an indexer timeout.
+-      withDeadline(this.plugin.search(toPluginQuery(query), toPluginConfig(config), this.host(config, signal), signal), signal),
++      withDeadline(this.plugin.search!(toPluginQuery(query), toPluginConfig(config), this.host(config, signal), signal), signal),
+     );
+     // A cover address is only worth carrying for a plugin that can fetch it.
+     return sanitizeCandidates(found, config, typeof this.plugin.fetchCover === 'function');
+--- a/server/src/modules/book-request/indexers/plugins/plugin-install.service.ts
++++ b/server/src/modules/book-request/indexers/plugins/plugin-install.service.ts
+@@ -59,6 +59,7 @@
+     baseUrlHint: plugin.baseUrlHint ?? null,
+     settingsFields: plugin.settingsFields ?? [],
+     hasSearch: typeof plugin.search === 'function',
++    hasCatalogue: typeof plugin.searchCatalogue === 'function',
+     hasTest: typeof plugin.test === 'function',
+     hasResolveFile: typeof plugin.resolveFile === 'function',
+     hasFetchTorrentFile: typeof plugin.fetchTorrentFile === 'function',
+--- a/server/src/modules/book-request/indexers/plugins/plugin-loader.service.ts
++++ b/server/src/modules/book-request/indexers/plugins/plugin-loader.service.ts
+@@ -163,6 +163,7 @@
+     assertPluginShape({
+       ...(plugin as Partial<IndexerPlugin>),
+       hasSearch: typeof (plugin as Partial<IndexerPlugin>).search === 'function',
++      hasCatalogue: typeof (plugin as Partial<IndexerPlugin>).searchCatalogue === 'function',
+       hasTest: typeof (plugin as Partial<IndexerPlugin>).test === 'function',
+       hasResolveFile: typeof (plugin as Partial<IndexerPlugin>).resolveFile === 'function',
+       hasFetchTorrentFile: typeof (plugin as Partial<IndexerPlugin>).fetchTorrentFile === 'function',
+--- a/server/src/modules/book-request/indexers/plugins/plugin-shape.ts
++++ b/server/src/modules/book-request/indexers/plugins/plugin-shape.ts
+@@ -33,6 +33,7 @@
+   mediaKinds?: unknown;
+   settingsFields?: readonly PluginSettingsField[];
+   hasSearch: boolean;
++  hasCatalogue?: boolean;
+   hasTest: boolean;
+   hasResolveFile: boolean;
+   hasFetchTorrentFile: boolean;
+@@ -54,7 +55,11 @@
+   }
+   if (plugin.update !== undefined) assertUpdateChannel(plugin.update);
+   if (typeof plugin.label !== 'string' || plugin.label.trim() === '') throw new Error('it declares no label');
+-  if (!plugin.hasSearch) throw new Error('it exports no search function');
++  if (plugin.hasCatalogue) {
++    if (plugin.hasSearch || plugin.hasResolveFile || plugin.hasFetchTorrentFile || plugin.seedsBack) {
++      throw new Error('a search-only catalogue cannot also deliver releases');
++    }
++  } else if (!plugin.hasSearch) throw new Error('it exports no search function');
+   if (!plugin.hasTest) throw new Error('it exports no test function');
+   if (typeof plugin.requiresCredential !== 'boolean') throw new Error('it does not say whether it requires a credential');
+   if (typeof plugin.usesCategories !== 'boolean') throw new Error('it does not say whether it uses categories');
+@@ -76,7 +81,7 @@
+   if (plugin.hasFetchTorrentFile && plugin.hasResolveFile) {
+     throw new Error('it declares both fetchTorrentFile and resolveFile, and a release can only be one of those');
+   }
+-  if (!plugin.hasFetchTorrentFile && !plugin.hasResolveFile) {
++  if (!plugin.hasCatalogue && !plugin.hasFetchTorrentFile && !plugin.hasResolveFile) {
+     throw new Error('it declares neither fetchTorrentFile nor resolveFile, so nothing it finds could be grabbed');
+   }
+ 
+--- a/server/src/modules/book-request/indexers/indexer-search.service.ts
++++ b/server/src/modules/book-request/indexers/indexer-search.service.ts
+@@ -8,6 +8,7 @@
+ } from '@bookorbit/types';
+ import type {
+   BookRequestMediaKind,
++  CatalogueHit,
+   IndexerSearchQuery,
+   IndexerSearchFailure,
+   IndexerSearchStatus,
+@@ -26,6 +27,7 @@
+ import { IndexerConfigService } from './indexer-config.service';
+ import { IndexerOperationLock } from './indexer-operation-lock';
+ import { IndexerRegistry } from './indexer-registry';
++import { PluginIndexerAdapter } from './plugins/plugin-host';
+ import { indexerSecrets, withSafeInfoUrl } from './release-info-url';
+ import { rejectRelease, scoreRelease, toReleaseItem, type ScoredRelease, type ScoringRequest } from './release-scoring';
+ import { buildSearchText } from './search-text';
+@@ -110,6 +112,8 @@
+       mode === 'all'
+         ? compatible
+         : compatible.filter((config) => {
++            const adapter = this.registry.find(config.adapterType);
++            if (adapter instanceof PluginIndexerAdapter && adapter.plugin.searchCatalogue) return false;
+             if (String(config.adapterType) === 'soulseek') return mode === 'soulseek';
+             return mode === 'ordinary' || (mode === 'isbn-capable' && this.searchesIsbn(config));
+           });
+@@ -122,7 +126,10 @@
+     const statuses: IndexerSearchStatus[] = [];
+     const scored: Array<{ scored: ScoredRelease; indexerName: string; managerPriority: number | null }> = [];
+ 
+-    for (const { config, releases, query: indexerQuery, failure, error } of outcomes) {
++    let catalogue: CatalogueHit[] | undefined;
++    for (const { config, releases, catalogue: hits, query: indexerQuery, failure, error } of outcomes) {
++      // Never add catalogue rows to the actionable cache, filters or scoring pipeline.
++      if (hits) (catalogue ??= []).push(...hits);
+       const seedsBack = this.registry.seedsBack(config.adapterType);
+       const delivery = this.registry.delivery(config.adapterType);
+       const soulseek = String(config.adapterType) === 'soulseek';
+@@ -200,6 +207,7 @@
+         color: config.color,
+         ok: true,
+         count: kept,
++        ...(hits ? { catalogueCount: hits.length } : {}),
+         filtered,
+         query: indexerQuery,
+         seedsBack,
+@@ -228,7 +236,8 @@
+     const releases = items.slice(0, MAX_MERGED_RELEASES).map(({ item }) => item);
+ 
+     const result: SearchResult = {
+-      ...(mode === 'ordinary' && searchable.length < compatible.length ? { soulseekAvailable: true } : {}),
++      ...(catalogue ? { catalogue } : {}),
++      ...(mode === 'ordinary' && compatible.some((c) => String(c.adapterType) === 'soulseek') ? { soulseekAvailable: true } : {}),
+       releases,
+       criteria: toSearchCriteria(scoringRequest, availableIsbns),
+       indexers: statuses,
+@@ -410,6 +419,10 @@
+     const managerRemainingMs = managerDeadlineAt === undefined ? configuredTimeoutMs : Math.max(1, managerDeadlineAt - Date.now());
+     const deadline = AbortSignal.timeout(Math.min(configuredTimeoutMs, managerRemainingMs));
+     try {
++      if (adapter instanceof PluginIndexerAdapter && adapter.plugin.searchCatalogue) {
++        const catalogue = await adapter.searchCatalogue(indexerScopedQuery, config, deadline);
++        return { config, query: indexerQuery, releases: [], catalogue };
++      }
+       // Raced against the deadline rather than merely handed it. An adapter that never settles -
+       // a plugin awaiting a dead promise, an HTTP client that loses its own timeout - holds one of
+       // the three search slots for the life of the process and `Promise.all` below never resolves,
+@@ -487,6 +500,7 @@
+ interface SearchOutcome {
+   config: ResolvedIndexerConfig;
+   releases: ReleaseCandidate[];
++  catalogue?: CatalogueHit[];
+   query?: IndexerSearchQuery;
+   failure?: IndexerSearchFailure;
+   error?: string;

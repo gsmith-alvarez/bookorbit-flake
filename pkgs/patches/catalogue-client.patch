@@ -1,0 +1,154 @@
+--- a/client/src/features/book-requests/composables/useReleasePicker.ts
++++ b/client/src/features/book-requests/composables/useReleasePicker.ts
+@@ -102,6 +102,7 @@
+ export function useReleasePicker(canManage: () => boolean) {
+   const basePath = () => fulfilmentBase(canManage())
+   const releases = ref<ReleaseCandidateItem[]>([])
++  const catalogue = ref<ReleaseSearchResult['catalogue']>()
+   const indexers = ref<IndexerSearchStatus[]>([])
+   const criteria = ref<ReleaseSearchCriteria | null>(null)
+   /** Enabled indexers that do not carry this medium and were never searched. Not failures. */
+@@ -144,6 +145,7 @@
+ 
+   function applyResult(result: ReleaseSearchResult): void {
+     releases.value = result.releases
++    catalogue.value = result.catalogue
+     criteria.value = result.criteria
+     indexers.value = result.indexers
+     uncoveredIndexerCount.value = result.uncoveredIndexerCount
+@@ -171,6 +173,7 @@
+     }
+ 
+     loading.value = true
++    catalogue.value = undefined
+     try {
+       let result: ReleaseSearchResult | null
+       if (custom) {
+@@ -180,7 +183,6 @@
+           body: JSON.stringify(options.overrides),
+         })
+         result = res.ok ? ((await res.json()) as ReleaseSearchResult) : null
+-        if (result) rememberSearch(path, { startedAt: Date.now(), result, pending: null })
+       } else {
+         result = await loadDefaultSearch(path, options.refresh === true)
+       }
+@@ -189,6 +191,7 @@
+         loadFailed.value = true
+         return false
+       }
++      if (custom) rememberSearch(path, { startedAt: Date.now(), result, pending: null })
+       applyResult(result)
+       return true
+     } catch {
+@@ -250,6 +253,7 @@
+   function reset(): void {
+     searchGeneration++
+     releases.value = []
++    catalogue.value = undefined
+     criteria.value = null
+     indexers.value = []
+     uncoveredIndexerCount.value = 0
+@@ -273,6 +277,7 @@
+ 
+   return {
+     releases,
++    catalogue,
+     criteria,
+     indexers,
+     uncoveredIndexerCount,
+--- a/client/src/features/book-requests/components/ReleasePickerPanel.vue
++++ b/client/src/features/book-requests/components/ReleasePickerPanel.vue
+@@ -85,6 +85,7 @@
+ 
+ const {
+   releases,
++  catalogue,
+   criteria,
+   indexers,
+   uncoveredIndexerCount,
+@@ -294,6 +295,7 @@
+     dotClass: sourceDotClass(indexer.color),
+     ok: indexer.ok,
+     count: indexer.count,
++    catalogueCount: indexer.catalogueCount,
+     filtered: indexer.filtered,
+     failure: indexer.failure ?? null,
+   })),
+@@ -359,6 +361,7 @@
+   dotClass: string
+   ok: boolean
+   count: number
++  catalogueCount?: number
+   filtered: number
+   failure: IndexerSearchFailure | null
+ }
+@@ -1072,7 +1075,7 @@
+     >
+       <i18n-t
+         v-if="searchFoundNothing"
+-        keypath="bookRequests.releases.criteria.nothingFound"
++        :keypath="catalogue?.length ? 'bookRequests.releases.catalogue.noReleases' : 'bookRequests.releases.criteria.nothingFound'"
+         tag="p"
+         scope="global"
+         class="min-w-0 flex-1 font-medium text-foreground @min-[35rem]:flex-initial"
+@@ -1151,6 +1154,9 @@
+               <ArrowUpRight :size="12" aria-hidden="true" />
+             </RouterLink>
+           </template>
++          <span v-else-if="row.catalogueCount !== undefined" class="text-muted-foreground">
++            {{ t('bookRequests.releases.catalogue.matches', { count: row.catalogueCount }) }}
++          </span>
+           <template v-else>
+             <template v-if="row.count > 0">
+               <b class="font-semibold text-foreground tabular-nums" aria-hidden="true">{{ formatNumber(row.count) }}</b>
+@@ -1464,6 +1470,32 @@
+         </div>
+ 
+         <template v-else>
++          <details
++            v-if="catalogue?.length"
++            :open="releases.length === 0"
++            class="mb-3 rounded-lg border border-border bg-muted/20 text-xs text-muted-foreground"
++          >
++            <summary class="cursor-pointer rounded-lg px-3 py-2 font-medium text-foreground hover:bg-accent">
++              {{ t('bookRequests.releases.catalogue.heading', { count: catalogue.length }) }}
++            </summary>
++            <ul class="max-h-[min(16rem,35vh)] overflow-y-auto border-t border-border px-3 [overflow-wrap:anywhere]" tabindex="0">
++              <li v-for="(hit, index) in catalogue" :key="index" class="space-y-0.5 border-b border-border py-2 last:border-0">
++                <p class="font-medium text-foreground">{{ hit.title }} · {{ hit.indexerName }}</p>
++                <p>{{ [hit.author, hit.year, hit.format, hit.language, hit.source].filter(Boolean).join(' · ') }}</p>
++                <p v-if="hit.seeders !== undefined" class="tabular-nums">
++                  <template v-if="hit.seeders === null">{{ t('bookRequests.releases.catalogue.unknown') }}</template>
++                  <template v-else>
++                    {{ t('bookRequests.releases.catalogue.swarm', { seeders: formatNumber(hit.seeders), leechers: hit.leechers === null ? '—' : formatNumber(hit.leechers) }) }}
++                  </template>
++                  <time v-if="hit.checkedAt" :datetime="hit.checkedAt">
++                    · {{ t('bookRequests.releases.catalogue.checked', { date: formatDate(new Date(hit.checkedAt), { dateStyle: 'medium', timeStyle: 'short' }) }) }}
++                  </time>
++                </p>
++              </li>
++            </ul>
++          </details>
++          <p v-else-if="catalogue" class="mb-3 text-xs text-muted-foreground">{{ t('bookRequests.releases.catalogue.empty') }}</p>
++
+           <!--
+             Nothing was asked anything, so this is not a fact about the book. The fix is one of two
+             things and they are not interchangeable: an instance with three sources switched off
+--- a/client/src/locales/en.json
++++ b/client/src/locales/en.json
+@@ -12406,6 +12406,15 @@
+       "tiedWithBest": "{count, plural, one {# other release scored the same} other {# other releases scored the same}}",
+       "inspectionFailedHint": "It was not sent to a download client. Try again, or use Paste a link instead.",
+       "inspectionFailedHintGeneric": "It was not sent to a download client. Try again, or choose another release.",
++      "catalogue": {
++        "heading": "Catalogue matches · Search only ({count})",
++        "empty": "No catalogue matches.",
++        "unknown": "Swarm availability unknown",
++        "swarm": "Seeders: {seeders} · Leechers: {leechers}",
++        "checked": "Checked {date}",
++        "noReleases": "No downloadable releases found for {key}.",
++        "matches": "Catalogue: {count}"
++      },
+       "mediumUncovered": "No source carries this kind of book.",
+       "mediumUncoveredHint": "None of your enabled indexers cover it. Add one that does, or paste a link yourself.",
+       "noSourcesConfigured": "No search sources are set up yet.",
