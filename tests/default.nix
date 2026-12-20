@@ -30,6 +30,14 @@
       plugins
       ;
   };
+  lifecycle = import ./lifecycle.nix {
+    inherit
+      pkgs
+      nixpkgs
+      self
+      system
+      ;
+  };
   tools = import ./tools.nix {
     inherit pkgs tools;
   };
