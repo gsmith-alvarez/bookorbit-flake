@@ -2,14 +2,19 @@
 
 import argparse
 import json
+import os
+from pathlib import Path
 import re
+import sys
+from time import monotonic, time
 
 from flask import Flask, abort, request
 from waitress import serve
 
-from providers import DOI, SLUG, SourceError, audio, crossref, isbn13, openstax, subjects
+from providers import DOI, SLUG, SourceError, audio, crossref, isbn13, openstax, refresh_openstax, subjects
 
 SOURCES = {'audiosilo-recordings': audio, 'crossref-books': crossref, 'openstax': openstax}
+REQUEST_BUDGET = 15.0
 
 
 def info(key, openalex):
@@ -80,7 +85,8 @@ def create_app(enabled, openalex):
             if identifier:
                 abort(404)
             return {'matches': []}
-        matches = SOURCES[key](query, author, isbn, limit, lookup)
+        deadline = monotonic() + REQUEST_BUDGET
+        matches = SOURCES[key](query, author, isbn, limit, lookup, deadline=deadline)
         if identifier:
             matches = [record for record in matches if record['providerId'] == identifier]
             if not matches:
@@ -88,7 +94,7 @@ def create_app(enabled, openalex):
         partial = False
         if matches and key == 'crossref-books' and openalex:
             try:
-                subjects(matches)
+                subjects(matches, deadline=deadline)
             except SourceError:
                 # Optional subject classification must not hide a publisher's record.
                 partial = True
@@ -97,15 +103,53 @@ def create_app(enabled, openalex):
     return app
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--port', type=int)
     parser.add_argument('--openalex', action='store_true')
     parser.add_argument('--manifest', action='store_true')
-    parser.add_argument('sources', nargs='+', choices=SOURCES)
-    args = parser.parse_args()
+    parser.add_argument('--refresh-openstax', nargs='?', const='', default=None, metavar='PATH')
+    parser.add_argument('--max-age', type=float, default=86400)
+    parser.add_argument('--force', action='store_true')
+    parser.add_argument('sources', nargs='*', choices=SOURCES)
+    args = parser.parse_args(argv)
+    if args.refresh_openstax is not None:
+        if args.manifest or args.port is not None or args.sources:
+            parser.error('--refresh-openstax cannot be combined with server flags or sources')
+        if args.max_age < 0:
+            parser.error('--max-age must be non-negative')
+        target_path = args.refresh_openstax or os.environ.get('OPENSTAX_CATALOGUE', '')
+        if not target_path:
+            parser.error('--refresh-openstax requires a path or OPENSTAX_CATALOGUE')
+        target = Path(target_path)
+        if not args.force:
+            try:
+                stat = target.stat()
+            except FileNotFoundError:
+                stat = None
+            if stat is not None:
+                age = time() - stat.st_mtime
+                if age < args.max_age:
+                    print(f'OpenStax catalogue is fresh ({int(age)}s < {int(args.max_age)}s); skipping refresh')
+                    return 0
+        try:
+            books = refresh_openstax(target)
+        except (SourceError, OSError) as error:
+            print(f'OpenStax catalogue refresh failed: {error}', file=sys.stderr)
+            return 1
+        print(f'Indexed {len(books)} OpenStax books')
+        return 0
+    if args.port is None:
+        parser.error('the following arguments are required: --port')
+    if not args.sources:
+        parser.error('the following arguments are required: sources')
     if args.manifest:
         print(json.dumps([dict(url=f'http://127.0.0.1:{args.port}/{key}', info=info(key, args.openalex))
                           for key in args.sources]))
     else:
         serve(create_app(args.sources, args.openalex), host='127.0.0.1', port=args.port)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
