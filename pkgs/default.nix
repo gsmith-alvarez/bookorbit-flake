@@ -6,7 +6,7 @@ let
   nodejs = pkgs.nodejs_24;
   bookorbit = import ./bookorbit.nix {
     inherit pkgs nodejs;
-    app = pins.bookorbit;
+    app = pins.bookorbit or null;
   };
   plugins = import ./indexers.nix {
     inherit pkgs nodejs;

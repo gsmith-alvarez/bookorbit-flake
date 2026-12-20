@@ -134,6 +134,12 @@ class TestPnpmHashParsing(unittest.TestCase):
                     "version": "3.13.0",
                     "hash": OTHER_HASH,
                     "pnpmHash": OTHER_HASH,
+                    "fallback": {
+                        "pullRequest": 600080,
+                        "untilVersion": "3.13.0",
+                        "rev": "1088aff1903802173a67f563223231948604cb89",
+                        "hash": OTHER_HASH,
+                    },
                 },
                 "plugins": {},
             }, indent=2) + "\n"
@@ -151,9 +157,10 @@ class TestPnpmHashParsing(unittest.TestCase):
                 mock.patch.object(update, "ROOT", tmp_path),
                 mock.patch.object(update, "PINS", pins_path),
                 mock.patch.object(update, "LOCK", lock_path),
-                mock.patch.object(update, "update_app", return_value=True),
+                mock.patch.object(update, "get_json", side_effect=AssertionError("Must not query BookOrbit releases")),
+                mock.patch.object(update, "update_fallback", return_value=False),
                 mock.patch.object(update, "native_recipe", return_value={
-                    "version": "3.12.0",
+                    "version": "3.10.0",
                     "pnpmHash": OTHER_HASH,
                 }),
                 mock.patch.object(update, "pnpm_hash", return_value=SAMPLE_HASH),
@@ -166,39 +173,79 @@ class TestPnpmHashParsing(unittest.TestCase):
             self.assertEqual(pins_path.read_text(), initial_pins)
             self.assertEqual(lock_path.read_text(), initial_lock)
 
+    def test_main_skips_bookorbit_when_absent_from_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pins_path = tmp_path / "pins.json"
+            lock_path = tmp_path / "flake.lock"
+            initial_pins = json.dumps({"plugins": {}}, indent=2) + "\n"
+            pins_path.write_text(initial_pins)
+            lock_path.write_text('{"nodes": {"v": 1}}\n')
+
+            def fake_run(cmd, cwd=None, check=False, stderr=None, text=False):
+                if cmd[:3] == ["nix", "flake", "update"]:
+                    lock_path.write_text('{"nodes": {"v": 2}}\n')
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+            with (
+                mock.patch.object(update, "ROOT", tmp_path),
+                mock.patch.object(update, "PINS", pins_path),
+                mock.patch.object(update, "LOCK", lock_path),
+                mock.patch.object(update, "native_recipe", side_effect=AssertionError("Should not probe native_recipe")),
+                mock.patch.object(update, "pnpm_hash", side_effect=AssertionError("Should not probe pnpm_hash")),
+                mock.patch.object(update, "verify_pnpm_deps", side_effect=AssertionError("Should not verify pnpmDeps")),
+                mock.patch.object(update.subprocess, "run", side_effect=fake_run),
+            ):
+                update.main()
+
+            self.assertEqual(pins_path.read_text(), initial_pins)
+            self.assertEqual(lock_path.read_text(), '{"nodes": {"v": 2}}\n')
+
 
 class TestUpdateFallback(unittest.TestCase):
-    def test_removes_fallback_when_native_catches_up(self):
-        app = {
-            "version": "3.13.0",
-            "fallback": {
-                "pullRequest": 600080,
-                "untilVersion": "3.13.0",
-                "rev": "1088aff1903802173a67f563223231948604cb89",
-                "hash": OTHER_HASH,
+    def test_removes_bookorbit_pin_when_native_catches_up(self):
+        pins = {
+            "bookorbit": {
+                "version": "3.13.0",
+                "fallback": {
+                    "pullRequest": 600080,
+                    "untilVersion": "3.13.0",
+                    "rev": "1088aff1903802173a67f563223231948604cb89",
+                    "hash": OTHER_HASH,
+                },
             },
+            "plugins": {},
         }
-        changed = update.update_fallback(app, {"version": "3.13.0", "pnpmHash": SAMPLE_HASH})
+        changed = update.update_fallback(pins, {"version": "3.13.0", "pnpmHash": SAMPLE_HASH})
         self.assertTrue(changed)
-        self.assertNotIn("fallback", app)
+        self.assertNotIn("bookorbit", pins)
 
-    def test_removes_fallback_when_native_exceeds_until_version(self):
-        app = {
-            "version": "3.14.0",
-            "fallback": {
-                "pullRequest": 600080,
-                "untilVersion": "3.13.0",
-                "rev": "1088aff1903802173a67f563223231948604cb89",
-                "hash": OTHER_HASH,
+    def test_removes_bookorbit_pin_when_native_exceeds_until_version(self):
+        pins = {
+            "bookorbit": {
+                "version": "3.13.0",
+                "fallback": {
+                    "pullRequest": 600080,
+                    "untilVersion": "3.13.0",
+                    "rev": "1088aff1903802173a67f563223231948604cb89",
+                    "hash": OTHER_HASH,
+                },
             },
+            "plugins": {},
         }
-        changed = update.update_fallback(app, {"version": "3.14.0", "pnpmHash": SAMPLE_HASH})
+        changed = update.update_fallback(pins, {"version": "3.14.0", "pnpmHash": SAMPLE_HASH})
         self.assertTrue(changed)
-        self.assertNotIn("fallback", app)
+        self.assertNotIn("bookorbit", pins)
 
-    def test_noop_without_fallback(self):
-        app = {"version": "3.13.0"}
-        self.assertFalse(update.update_fallback(app, {"version": "3.13.0"}))
+    def test_removes_bookorbit_pin_without_fallback(self):
+        pins = {"bookorbit": {"version": "3.13.0"}, "plugins": {}}
+        self.assertTrue(update.update_fallback(pins, {"version": "3.10.0"}))
+        self.assertNotIn("bookorbit", pins)
+
+    def test_noop_without_bookorbit_pin(self):
+        pins = {"plugins": {}}
+        self.assertFalse(update.update_fallback(pins, {"version": "3.13.0"}))
 
 
 class TestCacheRetention(unittest.TestCase):

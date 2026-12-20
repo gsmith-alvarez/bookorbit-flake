@@ -1,4 +1,4 @@
-"""Refresh nixpkgs, the BookOrbit recipe and stable releases with Python 3 and Nix flakes."""
+"""Refresh nixpkgs, the transitional BookOrbit fallback, and indexer pins with Python 3 and Nix flakes."""
 
 import base64
 import binascii
@@ -52,13 +52,14 @@ def native_recipe():
     ))
 
 
-def update_fallback(app, native):
-    fallback = app.get("fallback")
-    if not fallback:
+def update_fallback(pins, native):
+    app = pins.get("bookorbit")
+    if app is None:
         return False
-    if version(native["version"]) >= version(fallback["untilVersion"]):
-        print(f"Using the native nixpkgs recipe ({native['version']})")
-        del app["fallback"]
+    fallback = app.get("fallback")
+    if not fallback or version(native["version"]) >= version(fallback["untilVersion"]):
+        print(f"Using pkgs.bookorbit directly from nixpkgs ({native['version']})")
+        del pins["bookorbit"]
         return True
 
     number = fallback["pullRequest"]
@@ -160,20 +161,6 @@ def verify_pnpm_deps(cwd=ROOT):
         raise SystemExit(f"Computed pnpmHash failed verification:\n{result.stderr}")
 
 
-def update_app(app):
-    release = get_json("https://api.github.com/repos/bookorbit/bookorbit/releases/latest")
-    tag = release["tag_name"]
-    if not tag.startswith("v"):
-        raise ValueError(f"Unexpected BookOrbit release tag: {tag!r}")
-    latest = tag[1:]
-    if version(latest) > version(app["version"]):
-        print(f"bookorbit: {app['version']} -> {latest}")
-        source = prefetch("bookorbit/bookorbit", f"refs/tags/{tag}")
-        app.update(version=latest, hash=source["hash"])
-        return True
-    return False
-
-
 def update_plugin(name, pin):
     repo = f"{pin['owner']}/{pin['repo']}"
     manifest = "update.json" if name == "standard-ebooks" else f"updates/{name}.json"
@@ -203,8 +190,6 @@ def main():
     pins_text = PINS.read_text()
     lock_text = LOCK.read_text()
     pins = json.loads(pins_text)
-    app = pins["bookorbit"]
-    app_changed = update_app(app)
     for name, pin in pins["plugins"].items():
         update_plugin(name, pin)
 
@@ -212,16 +197,15 @@ def main():
     try:
         subprocess.run(["nix", "flake", "update", "nixpkgs"], cwd=ROOT, check=True)
         updated_lock = LOCK.read_text()
-        native = native_recipe()
-        recipe_changed = update_fallback(app, native)
-        if app["version"] == native["version"]:
-            app["pnpmHash"] = native["pnpmHash"]
-        elif app_changed or recipe_changed or updated_lock != lock_text:
-            app["pnpmHash"] = ""
-            PINS.write_text(json.dumps(pins, indent=2) + "\n")
-            app["pnpmHash"] = pnpm_hash()
-            PINS.write_text(json.dumps(pins, indent=2) + "\n")
-            verify_pnpm_deps()
+        if "bookorbit" in pins:
+            native = native_recipe()
+            recipe_changed = update_fallback(pins, native)
+            if "bookorbit" in pins and (recipe_changed or updated_lock != lock_text):
+                pins["bookorbit"]["pnpmHash"] = ""
+                PINS.write_text(json.dumps(pins, indent=2) + "\n")
+                pins["bookorbit"]["pnpmHash"] = pnpm_hash()
+                PINS.write_text(json.dumps(pins, indent=2) + "\n")
+                verify_pnpm_deps()
         pins_text, lock_text = json.dumps(pins, indent=2) + "\n", updated_lock
     finally:
         if PINS.read_text() != pins_text:
