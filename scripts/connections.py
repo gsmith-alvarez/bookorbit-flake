@@ -8,6 +8,42 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 
+VALID_MODES = ("managed", "seed", "unmanaged")
+
+
+def validate_mode(value, context):
+    if not isinstance(value, str) or value not in VALID_MODES:
+        raise SystemExit(
+            f"Invalid mode {value!r} for {context}; expected one of {', '.join(VALID_MODES)}"
+        )
+    return value
+
+
+def parse_config(desired):
+    if isinstance(desired, list):
+        default_mode = "managed"
+        entries = desired
+    elif isinstance(desired, dict):
+        default_mode = validate_mode(desired.get("mode", "managed"), "download clients")
+        entries = desired.get("clients")
+        if not isinstance(entries, list):
+            raise SystemExit("Expected 'clients' list in download clients config")
+    else:
+        raise SystemExit("Expected a JSON list or {mode, clients} object for download clients")
+
+    parsed = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise SystemExit(f"Expected download client entry {index} to be a JSON object")
+        item = dict(entry)
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise SystemExit(f"Expected non-empty 'name' in download client entry {index}")
+        mode = validate_mode(item.pop("mode", default_mode), f"client {name}")
+        parsed.append((mode, item))
+    return parsed
+
+
 def credential(name):
     value = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text().rstrip("\r\n")
     if not value or "\n" in value or "\r" in value:
@@ -16,11 +52,17 @@ def credential(name):
 
 
 def reconcile(request, desired):
+    parsed = parse_config(desired)
+    active = [(mode, item) for mode, item in parsed if mode != "unmanaged"]
+    if not active:
+        return
     endpoint = "/api/v1/admin/download-clients"
     existing = {row["name"].casefold(): row for row in request("GET", endpoint)["clients"]}
-    for item in desired:
+    for mode, item in active:
         name = item["name"]
         row = existing.get(name.casefold())
+        if mode == "seed" and row is not None:
+            continue
         secret = item.pop("credential", None)
         if secret:
             item["password"] = credential(secret)
