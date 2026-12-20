@@ -33,13 +33,24 @@ let
     ];
   };
   localDatabase = cfg.createDatabaseLocally && cfg.user == "bookorbit";
-  absolute = types.addCheck types.str (s: lib.hasPrefix "/" s && s != "/" && !lib.hasInfix "\n" s);
+  pathSegments =
+    path: lib.filter (segment: segment != "" && segment != ".") (lib.splitString "/" path);
+  normalizeDirectory = path: "/" + lib.concatStringsSep "/" (pathSegments path);
+  absolute = types.addCheck (types.strMatching "/[^\n\r]+") (
+    path:
+    let
+      segments = pathSegments path;
+    in
+    segments != [ ] && !(builtins.elem ".." segments)
+  );
+  overlaps =
+    a: b: a != null && b != null && (a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a);
   directory =
     description: default:
     mkOption {
       type = types.nullOr absolute;
       inherit description default;
-      apply = value: if value == null then null else lib.removeSuffix "/" value;
+      apply = value: if value == null then null else normalizeDirectory value;
     };
   underRoot = name: if cfg.libraryRoot == null then null else "${cfg.libraryRoot}/${name}";
 in
@@ -100,10 +111,10 @@ in
       {
         assertion =
           let
-            paths = lib.filter (p: p != null) (builtins.attrValues cfg.paths);
+            inherit (cfg.paths) books audiobooks dock;
           in
-          lib.length paths == lib.length (lib.unique paths);
-        message = "BookOrbit's books, audiobooks and dock directories must be distinct.";
+          !(overlaps books audiobooks || overlaps books dock || overlaps audiobooks dock);
+        message = "BookOrbit's books, audiobooks and dock directories must be distinct and non-nested.";
       }
     ];
     services.bookorbit = {

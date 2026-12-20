@@ -74,7 +74,11 @@ let
           "Allowed directories for imports. Required except for clients staging downloads locally.";
     };
   };
-  entries = lib.mapAttrsToList (name: value: { inherit name; } // value) clients;
+  activeEntries = lib.mapAttrsToList (name: value: value // { inherit name; }) (
+    lib.filterAttrs (
+      _: value: (if value.mode == null then cfg.connections.mode else value.mode) != "unmanaged"
+    ) clients
+  );
   credential = i: "client-${toString i}";
   payload = {
     inherit (cfg.connections) mode;
@@ -82,7 +86,7 @@ let
       i: entry:
       lib.filterAttrs (_: value: value != null) (removeAttrs entry [ "passwordFile" ])
       // lib.optionalAttrs (entry.passwordFile != null) { credential = credential i; }
-    ) entries;
+    ) activeEntries;
   };
   configFile = pkgs.writeText "bookorbit-clients.json" (builtins.toJSON payload);
 in
@@ -96,19 +100,20 @@ in
       field (types.attrsOf client) { }
         "Download clients keyed by their display names. Removing an entry stops management without deleting the client.";
   };
-  config = lib.mkIf (cfg.enable && clients != { }) {
+  config = lib.mkIf (cfg.enable && activeEntries != [ ]) {
     assertions = [
       {
         assertion = apiKeyFile != null;
         message = "services.bookorbit.connections.apiKeyFile is required when managing download clients.";
       }
       {
-        assertion = lib.all (c: c.adapterType == "torbox" || c.pathMappings != [ ]) entries;
+        assertion = lib.all (c: c.adapterType == "torbox" || c.pathMappings != [ ]) activeEntries;
         message = "BookOrbit needs pathMappings for each non-staging client.";
       }
       {
         assertion =
-          lib.length (lib.unique (map (c: lib.toLower (lib.trim c.name)) entries)) == lib.length entries;
+          lib.length (lib.unique (map (c: lib.toLower (lib.trim c.name)) activeEntries))
+          == lib.length activeEntries;
         message = "BookOrbit client names must be unique ignoring case and whitespace.";
       }
     ];
@@ -132,7 +137,7 @@ in
           ++ lib.concatLists (
             lib.imap0 (
               i: entry: lib.optional (entry.passwordFile != null) "${credential i}:${entry.passwordFile}"
-            ) entries
+            ) activeEntries
           );
         ExecStart = "${pkgs.python3}/bin/python3 ${../scripts/connections.py} ${toString cfg.environment.PORT} ${configFile}";
       };

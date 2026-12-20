@@ -40,7 +40,8 @@ def parse_config(desired):
         if not isinstance(name, str) or not name.strip():
             raise SystemExit(f"Expected non-empty 'name' in download client entry {index}")
         mode = validate_mode(item.pop("mode", default_mode), f"client {name}")
-        parsed.append((mode, item))
+        if mode != "unmanaged":
+            parsed.append((mode, item))
     return parsed
 
 
@@ -51,11 +52,7 @@ def credential(name):
     return value
 
 
-def reconcile(request, desired):
-    parsed = parse_config(desired)
-    active = [(mode, item) for mode, item in parsed if mode != "unmanaged"]
-    if not active:
-        return
+def reconcile(request, active):
     endpoint = "/api/v1/admin/download-clients"
     existing = {row["name"].casefold(): row for row in request("GET", endpoint)["clients"]}
     for mode, item in active:
@@ -85,6 +82,10 @@ def reconcile(request, desired):
 
 
 def main(port, config):
+    active = parse_config(json.loads(Path(config).read_text()))
+    if not active:
+        return
+
     # Deliberately avoid proxies and redirects for this loopback-only API.
     server = HTTPConnection("127.0.0.1", int(port), timeout=10)
     headers = {"X-Api-Key": credential("api-key"), "Content-Type": "application/json"}
@@ -110,7 +111,7 @@ def main(port, config):
         if time.monotonic() >= deadline:
             raise SystemExit("BookOrbit was not ready within 60 seconds")
         time.sleep(1)
-    reconcile(request, json.loads(Path(config).read_text()))
+    reconcile(request, active)
 
 
 if __name__ == "__main__":

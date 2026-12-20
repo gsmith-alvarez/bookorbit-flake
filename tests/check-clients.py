@@ -87,6 +87,9 @@ clients = dict(mode='unmanaged', clients=[
          allowPrivateAddress=True,
          pathMappings=[dict(remotePath='/ignored2', localPath='/mnt/ignored2')]),
 ])
+# No API credential or running BookOrbit server is needed for an inactive config.
+config.write_text(json.dumps(clients))
+subprocess.run(command, env={}, timeout=5, check=True)
 fourth = apply()
 assert set(fourth) == {'Torrent', 'News', 'Seeded'}
 assert fourth['Torrent'] == first['Torrent']

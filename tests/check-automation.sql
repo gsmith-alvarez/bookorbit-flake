@@ -121,13 +121,70 @@ BEGIN
             FROM app_settings WHERE key = 'metadata_fetch_preferences'), 'unmanaged fieldRules must not update';
 END $$;
 
+-- Protected rows must abort reconciliation, not merely skip updating the secret column.
+INSERT INTO request_indexer_managers (name, type, base_url, credentials_enc)
+VALUES ('Test manager', 'prowlarr', 'https://manager.example', 'manager-token');
+INSERT INTO request_indexers
+    (name, adapter_type, base_url, manager_id, manager_external_id, manager_metadata)
+SELECT 'Managed feed', 'torznab', 'https://manager.example/1', id, '1', '{}'
+FROM request_indexer_managers WHERE name = 'Test manager';
+
+CREATE TEMP TABLE unexpected_success (scenario text);
+\set ON_ERROR_STOP off
+\set config '{"indexers":{"mode":"managed","items":[{"name":"library genesis","adapter_type":"libgen","base_url":"https://libgen.li"}]},"automation":{"mode":"unmanaged"},"destinations":{"mode":"unmanaged"},"metadataProviders":{"mode":"unmanaged"},"fieldRules":{"mode":"unmanaged"}}'
+BEGIN;
+\i :reconcile
+INSERT INTO unexpected_success VALUES ('credential redirect');
+COMMIT;
+\set config '{"indexers":{"mode":"managed","items":[{"name":"New account","adopt_from":"Library Genesis","adapter_type":"libgen","base_url":"https://other.example"}]},"automation":{"mode":"unmanaged"},"destinations":{"mode":"unmanaged"},"metadataProviders":{"mode":"unmanaged"},"fieldRules":{"mode":"unmanaged"}}'
+BEGIN;
+\i :reconcile
+INSERT INTO unexpected_success VALUES ('redirect via explicit rename');
+COMMIT;
+\set config '{"indexers":{"mode":"managed","items":[{"name":"Managed feed","adapter_type":"torznab","base_url":"https://other.example"}]},"automation":{"mode":"unmanaged"},"destinations":{"mode":"unmanaged"},"metadataProviders":{"mode":"unmanaged"},"fieldRules":{"mode":"unmanaged"}}'
+BEGIN;
+\i :reconcile
+INSERT INTO unexpected_success VALUES ('manager-owned feed');
+COMMIT;
+\set config '{"indexers":{"mode":"unmanaged"},"automation":{"mode":"unmanaged"},"destinations":{"mode":"unmanaged"},"metadataProviders":{"mode":"managed","items":[{"url":"http://127.0.0.1:17070/audiosilo-recordings","info":{"key":"audiosilo-recordings"}}]},"fieldRules":{"mode":"unmanaged"}}'
+BEGIN;
+\i :reconcile
+INSERT INTO unexpected_success VALUES ('metadata authorization redirect');
+COMMIT;
+\set ON_ERROR_STOP on
+DO $$
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM unexpected_success), (SELECT string_agg(scenario, ', ') FROM unexpected_success);
+    ASSERT (SELECT base_url = 'https://manager.example/1' FROM request_indexers WHERE name = 'Managed feed');
+END $$;
+DELETE FROM request_indexer_managers WHERE name = 'Test manager';
+
+-- A single existing source of this adapter is not consent to rename it.
+\set config '{"indexers":{"mode":"managed","items":[{"name":"Second account","adapter_type":"libgen","base_url":"https://other.example"}]},"automation":{"mode":"unmanaged"},"destinations":{"mode":"unmanaged"},"metadataProviders":{"mode":"unmanaged"},"fieldRules":{"mode":"unmanaged"}}'
+BEGIN;
+\i :reconcile
+COMMIT;
+DO $$
+BEGIN
+    ASSERT EXISTS (SELECT FROM request_indexers WHERE name = 'Library Genesis'
+                   AND base_url = 'https://custom-libgen.example' AND credentials_enc = 'enc-libgen');
+    ASSERT EXISTS (SELECT FROM request_indexers WHERE name = 'Second account'
+                   AND base_url = 'https://other.example' AND credentials_enc IS NULL);
+END $$;
+DELETE FROM request_indexers WHERE name = 'Second account';
+
 -- 4. Managed mode across all 5 sections (re-enabling LibriVox feeds the tier in the same txn).
 -- Add a duplicate mapping for /media/My Books to test destination ambiguity safeguard.
 INSERT INTO library_folders (library_id, path) VALUES (20, '/media/My Books');
 UPDATE app_settings SET value = jsonb_set(value::jsonb, '{customTopLevel}', '42'::jsonb)::text
 WHERE key = 'metadata_fetch_preferences';
 
-\set config '{"indexers":{"mode":"managed","items":[{"name":"LibriVox","adapter_type":"librivox","base_url":"https://librivox.org","enabled":true,"settings":null},{"name":"Library Genesis","adapter_type":"libgen","base_url":"https://libgen.li","enabled":true,"settings":{"ebookFormats":"epub,pdf"}},{"name":"Managed Extra","adapter_type":"managed-extra","base_url":"https://extra.example.org","enabled":true,"settings":{"searchOnly":true}}]},"automation":{"mode":"managed","librivoxTier":true,"librivoxEnabled":true,"settings":{"book_request_release_profile_audiobook":[],"book_request_auto_grab_enabled":true}},"destinations":{"mode":"managed","books":"/media/My Books","audiobooks":"/unregistered"},"metadataProviders":{"mode":"managed","items":[{"url":"http://127.0.0.1:17070/audiosilo-recordings","info":{"key":"audiosilo-recordings","version":"3"}},{"url":"http://127.0.0.1:17070/openstax","info":{"key":"openstax","version":"3"}},{"url":"http://127.0.0.1:17070/crossref-books","info":{"key":"crossref-books","version":"3"}}]},"fieldRules":{"mode":"managed","rules":{"narrators":{"enabled":true,"mergeStrategy":"fillMissing","providers":["librofm","audible"]}}}}'
+CREATE TEMP TABLE previous_audio AS SELECT id FROM request_indexers WHERE name = 'Disabled audio';
+\set config '{"indexers":{"mode":"managed","items":[{"name":"LibriVox","adopt_from":"Disabled audio","adapter_type":"librivox","base_url":"https://librivox.org","enabled":true,"settings":null},{"name":"Library Genesis","adapter_type":"libgen","base_url":"https://custom-libgen.example","enabled":true,"settings":{"ebookFormats":"epub,pdf"}},{"name":"Managed Extra","adapter_type":"managed-extra","base_url":"https://extra.example.org","enabled":true,"settings":{"searchOnly":true}}]},"automation":{"mode":"managed","librivoxTier":true,"librivoxEnabled":true,"settings":{"book_request_release_profile_audiobook":[],"book_request_auto_grab_enabled":true}},"destinations":{"mode":"managed","books":"/media/My Books","audiobooks":"/unregistered"},"metadataProviders":{"mode":"managed","items":[{"url":"http://127.0.0.1:16063/audiosilo-recordings","info":{"key":"audiosilo-recordings","version":"3"}},{"url":"http://127.0.0.1:17070/openstax","info":{"key":"openstax","version":"3"}},{"url":"http://127.0.0.1:17070/crossref-books","info":{"key":"crossref-books","version":"3"}}]},"fieldRules":{"mode":"managed","rules":{"narrators":{"enabled":true,"mergeStrategy":"fillMissing","providers":["librofm","audible"]}}}}'
+BEGIN;
+\i :reconcile
+COMMIT;
+-- A retained adoption mapping must be safe on the next restart.
 BEGIN;
 \i :reconcile
 COMMIT;
@@ -137,9 +194,10 @@ DECLARE
     librivox_id integer;
     profile jsonb;
 BEGIN
-    ASSERT (SELECT name = 'LibriVox' AND enabled FROM request_indexers WHERE adapter_type = 'librivox'),
-           'managed must rename and re-enable drifted single-instance indexer';
-    ASSERT (SELECT base_url = 'https://libgen.li' AND settings = '{"ebookFormats":"epub,pdf"}'::jsonb
+    ASSERT (SELECT name = 'LibriVox' AND enabled AND id = (SELECT id FROM previous_audio)
+            FROM request_indexers WHERE adapter_type = 'librivox'),
+           'explicit adoption must rename the original row and keep its ID';
+    ASSERT (SELECT base_url = 'https://custom-libgen.example' AND settings = '{"ebookFormats":"epub,pdf"}'::jsonb
                    AND credentials_enc = 'enc-libgen'
             FROM request_indexers WHERE adapter_type = 'libgen'),
            'managed must update indexer fields without touching credentials_enc';
@@ -167,7 +225,7 @@ BEGIN
     ASSERT (SELECT base_url = 'http://127.0.0.1:17070/crossref-books' AND info->>'version' = '3'
             FROM metadata_http_providers WHERE key = 'crossref-books'),
            'managed metadataProviders must reconcile drifted base_url';
-    ASSERT (SELECT base_url = 'http://127.0.0.1:17070/audiosilo-recordings'
+    ASSERT (SELECT base_url = 'http://127.0.0.1:16063/audiosilo-recordings'
                    AND authorization_enc = 'secret-tok' AND info->>'version' = '3'
             FROM metadata_http_providers WHERE key = 'audiosilo-recordings'),
            'managed metadataProviders must never touch authorization_enc';

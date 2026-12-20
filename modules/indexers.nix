@@ -119,7 +119,14 @@ let
       }
     ) normalizedExtras
   );
-  registeredItems = bundledItems ++ extraItems;
+  registrations = bundledItems ++ extraItems;
+  registeredItems = map (
+    item:
+    item
+    // lib.optionalAttrs (cfg.indexers.adoptFrom ? ${item.adapter_type}) {
+      adopt_from = cfg.indexers.adoptFrom.${item.adapter_type};
+    }
+  ) registrations;
 in
 {
   imports = [ ./gutenberg.nix ];
@@ -144,6 +151,14 @@ in
         defaultText = lib.literalExpression ''if config.services.bookorbit.registerSources then "seed" else "unmanaged"'';
         description = "Ownership mode for declared request indexers in local PostgreSQL.";
       };
+      adoptFrom = mkOption {
+        type = types.attrsOf types.nonEmptyStr;
+        default = { };
+        example = {
+          librivox = "My audio source";
+        };
+        description = "Previous display name by plugin slug for explicit renames in managed mode.";
+      };
       items = mkOption {
         type = types.listOf (pkgs.formats.json { }).type;
         readOnly = true;
@@ -156,6 +171,17 @@ in
 
   config = mkIf cfg.enable {
     assertions = [
+      {
+        assertion =
+          cfg.indexers.adoptFrom == { }
+          || (
+            cfg.indexers.mode == "managed"
+            && lib.all (slug: lib.any (item: item.adapter_type == slug) registrations) (
+              builtins.attrNames cfg.indexers.adoptFrom
+            )
+          );
+        message = "BookOrbit indexers.adoptFrom requires managed mode and a registration for each slug.";
+      }
       {
         assertion = lib.all (slug: bundledCatalog ? ${slug}) (builtins.attrNames plugins);
         message = "Every bundled BookOrbit indexer plugin must have metadata in modules/indexers.nix.";

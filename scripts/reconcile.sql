@@ -11,6 +11,7 @@
 --       {
 --         "name": "Library Genesis",
 --         "adapter_type": "libgen",
+--         "adopt_from": "My source",                       // optional previous name, managed only
 --         "base_url": "https://libgen.li",
 --         "enabled": true,
 --         "settings": { "ebookFormats": "epub,pdf,azw3" }   // optional object or null
@@ -65,7 +66,8 @@ DECLARE
     v_mode text;
     v_items jsonb;
     v_dup text;
-    v_conflict text;
+    desired record;
+    existing request_indexers%ROWTYPE;
     v_bad text;
 BEGIN
     v_cfg := current_setting('bookorbit.reconcile_config')::jsonb;
@@ -103,6 +105,8 @@ BEGIN
        OR btrim(item->>'adapter_type') = ''
        OR jsonb_typeof(item->'base_url') IS DISTINCT FROM 'string'
        OR btrim(item->>'base_url') = ''
+       OR (item ? 'adopt_from' AND (v_mode <> 'managed'
+           OR jsonb_typeof(item->'adopt_from') <> 'string' OR btrim(item->>'adopt_from') = ''))
        OR ((item ? 'enabled') AND jsonb_typeof(item->'enabled') NOT IN ('boolean', 'null'))
        OR ((item ? 'settings') AND jsonb_typeof(item->'settings') NOT IN ('object', 'null'))
     LIMIT 1;
@@ -110,9 +114,12 @@ BEGIN
         RAISE EXCEPTION 'invalid indexer entry: %', v_bad;
     END IF;
 
-    SELECT lower(item->>'name') INTO v_dup
+    -- A row must not be claimed by two declarations, including through a rename.
+    SELECT lower(source.name) INTO v_dup
     FROM jsonb_array_elements(v_items) AS item
-    GROUP BY lower(item->>'name')
+    CROSS JOIN LATERAL (VALUES (item->>'name'), (item->>'adopt_from')) AS source(name)
+    WHERE source.name IS NOT NULL
+    GROUP BY lower(source.name)
     HAVING count(*) > 1
     LIMIT 1;
     IF v_dup IS NOT NULL THEN
@@ -135,103 +142,41 @@ BEGIN
         )
         ON CONFLICT (lower(name)) DO NOTHING;
     ELSE
-        -- managed: never change adapter_type on a name match, and never touch credentials_enc.
-        SELECT item.name INTO v_conflict
-        FROM jsonb_to_recordset(v_items) AS item(name text, adapter_type text)
-        JOIN request_indexers existing ON lower(existing.name) = lower(item.name)
-        WHERE existing.adapter_type <> item.adapter_type
-        LIMIT 1;
-        IF v_conflict IS NOT NULL THEN
-            RAISE EXCEPTION 'refusing to change adapter_type for indexer %', v_conflict;
-        END IF;
-
-        -- First update rows matching by case-insensitive name.
-        WITH desired AS (
-            SELECT name, adapter_type, base_url, coalesce(enabled, true) AS enabled, settings
+        -- An adapter can have multiple independent accounts. Only names identify rows.
+        FOR desired IN
+            SELECT name, adopt_from, adapter_type, base_url, coalesce(enabled, true) AS enabled, settings
             FROM jsonb_to_recordset(v_items) AS item(
-                name text,
-                adapter_type text,
-                base_url text,
-                enabled boolean,
-                settings jsonb
+                name text, adopt_from text, adapter_type text, base_url text, enabled boolean, settings jsonb
             )
-        )
-        UPDATE request_indexers AS existing
-        SET name = desired.name,
-            base_url = desired.base_url,
-            enabled = desired.enabled,
-            settings = desired.settings,
-            updated_at = now()
-        FROM desired
-        WHERE lower(existing.name) = lower(desired.name)
-          AND (
-              existing.name IS DISTINCT FROM desired.name
-              OR existing.base_url IS DISTINCT FROM desired.base_url
-              OR existing.enabled IS DISTINCT FROM desired.enabled
-              OR existing.settings IS DISTINCT FROM desired.settings
-          );
+        LOOP
+            BEGIN
+                SELECT * INTO STRICT existing FROM request_indexers
+                WHERE lower(name) IN (lower(desired.name), lower(desired.adopt_from))
+                FOR UPDATE;
+            EXCEPTION
+                WHEN no_data_found THEN
+                    INSERT INTO request_indexers (name, adapter_type, base_url, enabled, settings)
+                    VALUES (desired.name, desired.adapter_type, desired.base_url, desired.enabled, desired.settings);
+                    CONTINUE;
+                WHEN too_many_rows THEN
+                    RAISE EXCEPTION 'cannot adopt indexer %: target % already exists', desired.adopt_from, desired.name;
+            END;
 
-        -- Then reconcile renamed single-instance unmanaged indexers matching by unique adapter_type.
-        WITH desired AS (
-            SELECT name, adapter_type, base_url, coalesce(enabled, true) AS enabled, settings
-            FROM jsonb_to_recordset(v_items) AS item(
-                name text,
-                adapter_type text,
-                base_url text,
-                enabled boolean,
-                settings jsonb
-            )
-        ), unique_desired AS (
-            SELECT *
-            FROM desired d
-            WHERE (SELECT count(*) FROM desired d2 WHERE d2.adapter_type = d.adapter_type) = 1
-              AND NOT EXISTS (
-                  SELECT 1 FROM request_indexers r WHERE lower(r.name) = lower(d.name)
-              )
-        ), unique_existing AS (
-            SELECT r.id, r.adapter_type
-            FROM request_indexers r
-            WHERE r.manager_id IS NULL
-              AND (
-                  SELECT count(*)
-                  FROM request_indexers r2
-                  WHERE r2.adapter_type = r.adapter_type AND r2.manager_id IS NULL
-              ) = 1
-        )
-        UPDATE request_indexers AS existing
-        SET name = d.name,
-            base_url = d.base_url,
-            enabled = d.enabled,
-            settings = d.settings,
-            updated_at = now()
-        FROM unique_desired d
-        JOIN unique_existing e ON e.adapter_type = d.adapter_type
-        WHERE existing.id = e.id
-          AND (
-              existing.name IS DISTINCT FROM d.name
-              OR existing.base_url IS DISTINCT FROM d.base_url
-              OR existing.enabled IS DISTINCT FROM d.enabled
-              OR existing.settings IS DISTINCT FROM d.settings
-          );
+            IF existing.manager_id IS NOT NULL THEN
+                RAISE EXCEPTION 'refusing to manage manager-owned indexer %', existing.name;
+            ELSIF existing.adapter_type <> desired.adapter_type THEN
+                RAISE EXCEPTION 'refusing to change adapter_type for indexer %', existing.name;
+            ELSIF existing.credentials_enc IS NOT NULL AND existing.base_url <> desired.base_url THEN
+                RAISE EXCEPTION 'remove saved credentials before changing the URL of indexer %', existing.name;
+            END IF;
 
-        -- Finally insert any still-missing indexers.
-        WITH desired AS (
-            SELECT name, adapter_type, base_url, coalesce(enabled, true) AS enabled, settings
-            FROM jsonb_to_recordset(v_items) AS item(
-                name text,
-                adapter_type text,
-                base_url text,
-                enabled boolean,
-                settings jsonb
-            )
-        )
-        INSERT INTO request_indexers (name, adapter_type, base_url, enabled, settings)
-        SELECT d.name, d.adapter_type, d.base_url, d.enabled, d.settings
-        FROM desired d
-        WHERE NOT EXISTS (
-            SELECT 1 FROM request_indexers r WHERE lower(r.name) = lower(d.name)
-        )
-        ON CONFLICT (lower(name)) DO NOTHING;
+            UPDATE request_indexers
+            SET name = desired.name, base_url = desired.base_url, enabled = desired.enabled,
+                settings = desired.settings, updated_at = now()
+            WHERE id = existing.id
+              AND (name, base_url, enabled, settings) IS DISTINCT FROM
+                  (desired.name, desired.base_url, desired.enabled, desired.settings);
+        END LOOP;
     END IF;
 END $$;
 
@@ -517,11 +462,22 @@ BEGIN
             info = excluded.info,
             info_fetched_at = now(),
             updated_at = now()
-        WHERE existing.base_url IS DISTINCT FROM excluded.base_url
-           OR existing.enabled IS DISTINCT FROM true
-           OR existing.allow_private_address IS DISTINCT FROM true
-           OR existing.timeout_ms IS DISTINCT FROM 20000
-           OR existing.info IS DISTINCT FROM excluded.info;
+        WHERE (existing.authorization_enc IS NULL OR existing.base_url = excluded.base_url)
+          AND (existing.base_url IS DISTINCT FROM excluded.base_url
+               OR existing.enabled IS DISTINCT FROM true
+               OR existing.allow_private_address IS DISTINCT FROM true
+               OR existing.timeout_ms IS DISTINCT FROM 20000
+               OR existing.info IS DISTINCT FROM excluded.info);
+
+        -- ON CONFLICT locked every declared row, including those skipped above.
+        SELECT p.key INTO v_bad
+        FROM jsonb_to_recordset(v_items) AS provider(url text, info jsonb)
+        JOIN metadata_http_providers p ON p.key = provider.info->>'key'
+        WHERE p.authorization_enc IS NOT NULL AND p.base_url <> provider.url
+        LIMIT 1;
+        IF FOUND THEN
+            RAISE EXCEPTION 'remove saved authorization before changing the URL of metadata provider %', v_bad;
+        END IF;
     END IF;
 END $$;
 

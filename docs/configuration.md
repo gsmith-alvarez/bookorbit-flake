@@ -38,7 +38,7 @@ services.bookorbit = {
 };
 ```
 
-- Set any path under `paths` to `null` to leave it unmanaged. All non-null paths must be distinct absolute paths.
+- Set any path under `paths` to `null` to leave it unmanaged. Use absolute paths without `..`. Keep books, audiobooks and the dock separate: none can be inside another. Repeated slashes, `.` and trailing slashes do not make paths distinct. Avoid symlink aliases; validation does not inspect the filesystem.
 - Automatic destinations only resolve when exactly one library folder matches a path; missing or ambiguous folders stay empty rather than guessing.
 - Request settings under `automation.settings` / `automation.settingsFile` must start with `book_request_` and exclude destination keys.
 - To create subject shelves, set `subjectsFile` to a JSON map like `{"History":"History"}` and run `bookorbit-library scopes --dry-run` (or `collections --dry-run`), then drop `--dry-run` to apply.
@@ -56,7 +56,7 @@ Set `createDatabaseLocally = false`, put `DATABASE_URL` in your `environmentFile
 
 Two separate options cover download clients:
 
-- **`connections`** talks to BookOrbit's local HTTP API using a runtime `apiKeyFile` (a read/write key with *Manage app settings*) and optional per-client `passwordFile`. It works with external PostgreSQL too. Supported adapters: `qbittorrent`, `transmission`, `deluge`, `rtorrent`, `nzbget`, `sabnzbd`, `torbox`. Every client except `torbox` needs `pathMappings` for its completed folder. After rotating a secret file, run `systemctl restart bookorbit-connections.service`.
+- **`connections`** talks to BookOrbit's local HTTP API using a runtime `apiKeyFile` (a read/write key with *Manage app settings*) and optional per-client `passwordFile`. It works with external PostgreSQL too. Supported adapters: `qbittorrent`, `transmission`, `deluge`, `rtorrent`, `nzbget`, `sabnzbd`, `torbox`. Active clients except `torbox` need `pathMappings` for their completed folders. Clients in `unmanaged` mode load no credentials and need no mappings. If all clients are unmanaged, no API key or service is needed. After rotating a secret file, run `systemctl restart bookorbit-connections.service`.
 - **`integrations`** configures categories directly on local NixOS services (`qbittorrent`, `sabnzbd`, or `shelfmark`) during their startup. Note that `sabnzbd` depends on unfree `unrar`.
 
 ## Read-aloud worker

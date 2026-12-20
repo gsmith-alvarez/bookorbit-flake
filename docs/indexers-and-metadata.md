@@ -15,6 +15,17 @@ Every plugin under `services.bookorbit.plugins.<slug>.enable` defaults to `false
 
 Disable a source in Requests before removing its plugin option. Gutenberg refreshes run on `bookorbit-gutenberg.timer` and never block server startup if the mirror is down (`journalctl -u bookorbit-gutenberg.service`).
 
+In `managed` mode, registrations match by display name (case-insensitive), never by adapter alone. A different name creates a separate source. To keep a renamed source's ID, map the plugin slug to its previous display name:
+
+```nix
+services.bookorbit.indexers = {
+  mode = "managed";
+  adoptFrom.librivox = "My audio source";
+};
+```
+
+Remove the mapping after the rename. If both names already exist, resolve the conflict in the UI first. Manager-owned sources cannot be adopted. Managed reconciliation stops rather than switching adapters or sending saved credentials to a new URL. Remove the credential or metadata provider authorization in the UI before changing the URL, then set it again for the new endpoint.
+
 ## Extra and search-only indexers
 
 `services.bookorbit.extraIndexers.<slug>` accepts either a package containing `$out/index.mjs` (registered in the UI) or a package with declarative registration:
@@ -52,9 +63,9 @@ services.bookorbit.metadataProviders = {
 };
 ```
 
-- **AudioSilo Recordings** (`audiosilo-recordings`) keeps each narration separate so refreshes stay pinned to the matched recording ID.
+- **AudioSilo Recordings** (`audiosilo-recordings`) keeps each narration separate so refreshes stay pinned to the matched recording ID. A failed work lookup no longer hides matches from other works.
 - **Crossref Books** (`crossref-books`) matches books by ISBN, DOI, or title/author. Optional OpenAlex enrichment sends DOIs only and never hides a Crossref match if OpenAlex is unavailable.
-- **OpenStax** (`openstax`) searches a local textbook catalogue updated daily at `05:55` by `bookorbit-openstax.timer` under `/var/cache/bookorbit-metadata/openstax.json`. Failed refreshes keep the previous file and never block startup. Run `bookorbit-metadata --refresh-openstax` (with optional `PATH`, `--max-age SECONDS`, or `--force`) to refresh manually.
+- **OpenStax** (`openstax`) searches only the local textbook catalogue at `/var/cache/bookorbit-metadata/openstax.json`. `bookorbit-openstax.timer` refreshes it after activation and daily at `05:55`. Failed refreshes keep the last good snapshot. Until the first successful refresh, OpenStax searches report unavailable rather than fetching the catalogue on demand. To retry immediately, run `systemctl start bookorbit-openstax.service`.
 
 Provider lookups use bounded in-memory caching, deduplicate concurrent requests, fetch AudioSilo works in parallel, and share a 15-second request deadline (inside BookOrbit's 20-second timeout). Invalid or mismatched ISBNs never fall back to a title search.
 

@@ -214,6 +214,93 @@ assert [r['providerId'] for r in ordered] == [
 assert len(observed_deadlines) == 4
 assert all(dl == req_deadline for _, dl in observed_deadlines)
 
+# AudioSilo partial failure preserves parallel fetch, order, and shared deadline.
+reset_state()
+partial_barrier = Barrier(3, timeout=5)
+partial_deadlines = []
+
+
+def partial_audio_get(host, path, *, timeout=5.0, deadline=None, **params):
+    partial_deadlines.append((path, deadline))
+    if path == '/api/v1/works/search':
+        return {'results': [{'id': 'work-a'}, {'id': 'work-b'}, {'id': 'work-c'}]}
+    work_id = path.rsplit('/', 1)[-1]
+    partial_barrier.wait()
+    if work_id == 'work-b':
+        raise SourceError(503)
+    return dict(id=work_id, title=work_id.upper(), recordings=[dict(id=f'rec-{work_id}', runtime_min=10)])
+
+
+partial_deadline = providers.monotonic() + 15.0
+with patch('providers.get', side_effect=partial_audio_get):
+    partial_results = audio('query', None, None, 5, None, deadline=partial_deadline)
+assert [r['providerId'] for r in partial_results] == [
+    'work-a:rec-work-a:',
+    'work-c:rec-work-c:',
+]
+assert len(partial_deadlines) == 4
+assert all(dl == partial_deadline for _, dl in partial_deadlines)
+
+# Leading successful work supplies enough recordings despite a subsequent failed work.
+reset_state()
+
+
+def leading_ok_trailing_fail_get(host, path, *, timeout=5.0, deadline=None, **params):
+    if path == '/api/v1/works/search':
+        return {'results': [{'id': 'work-a'}, {'id': 'work-b'}]}
+    if path.endswith('/work-b'):
+        raise SourceError(503)
+    return dict(id='work-a', title='Work A', recordings=[
+        dict(id='rec-1', runtime_min=10),
+        dict(id='rec-2', runtime_min=20),
+    ])
+
+
+with patch('providers.get', side_effect=leading_ok_trailing_fail_get):
+    leading_results = audio('query', None, None, 2, None, deadline=providers.monotonic() + 15.0)
+assert [r['providerId'] for r in leading_results] == ['work-a:rec-1:', 'work-a:rec-2:']
+
+# All requested works failing propagates a real upstream SourceError, not empty success.
+reset_state()
+
+
+def all_fail_audio_get(host, path, *, timeout=5.0, deadline=None, **params):
+    if path == '/api/v1/works/search':
+        return {'results': [{'id': 'work-a'}, {'id': 'work-b'}]}
+    if path.endswith('/work-a'):
+        raise SourceError(429, retry_after=12)
+    raise SourceError(503)
+
+
+with patch('providers.get', side_effect=all_fail_audio_get):
+    try:
+        audio('query', None, None, 5, None, deadline=providers.monotonic() + 15.0)
+    except SourceError as exc:
+        assert exc.status == 429
+        assert exc.retry_after == 12
+    else:
+        raise AssertionError('expected SourceError')
+
+# Non-SourceError exceptions are not suppressed.
+reset_state()
+
+
+def unexpected_audio_error_get(host, path, *, timeout=5.0, deadline=None, **params):
+    if path == '/api/v1/works/search':
+        return {'results': [{'id': 'work-a'}, {'id': 'work-b'}]}
+    if path.endswith('/work-a'):
+        raise RuntimeError('boom')
+    return dict(id='work-b', title='Work B', recordings=[dict(id='rec-b', runtime_min=10)])
+
+
+with patch('providers.get', side_effect=unexpected_audio_error_get):
+    try:
+        audio('query', None, None, 5, None, deadline=providers.monotonic() + 15.0)
+    except RuntimeError as exc:
+        assert str(exc) == 'boom'
+    else:
+        raise AssertionError('expected RuntimeError')
+
 # Deadline enforcement in get(): <= 0.05s aborts with 504 before opening a connection.
 with patch('providers.HTTPSConnection') as conn_cls:
     try:
@@ -314,35 +401,127 @@ with TemporaryDirectory() as tmp:
             raise AssertionError('expected SourceError')
     assert cat_path.read_bytes() == before_bytes
 
-    # catalogue() loads persisted file without calling upstream.
+    # Refresh returning only malformed entries preserves the existing good catalogue.
+    with patch('providers.get', return_value={'items': [{'id': 99, 'book_state': 'live'}], 'meta': {'total_count': 1}}):
+        try:
+            refresh_openstax(cat_path)
+        except SourceError:
+            pass
+        else:
+            raise AssertionError('expected SourceError')
+    assert cat_path.read_bytes() == before_bytes
+
+    # catalogue() loads persisted file without calling upstream or writing.
     reset_state()
     with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(cat_path)}), \
-            patch('providers.get', side_effect=AssertionError('unexpected upstream call')):
+            patch('providers.get') as get_mock, \
+            patch('providers._write_catalogue_atomic') as write_mock:
         loaded = openstax('Calculus One', '', None, 5, None)
         assert [r['title'] for r in loaded] == ['Calculus One']
+        get_mock.assert_not_called()
+        write_mock.assert_not_called()
 
-    # Hot-reload when timer atomically replaces the catalogue file.
+    # Hot-reload when timer atomically replaces the catalogue file (no GET or write).
     replacement = Path(tmp) / 'replacement.json'
     replacement.write_text(json.dumps([make_stax_book(9, 'Linear Algebra Live')]), encoding='utf-8')
     os.replace(replacement, cat_path)
     with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(cat_path)}), \
-            patch('providers.get', side_effect=AssertionError('unexpected upstream call')):
+            patch('providers.get') as get_mock, \
+            patch('providers._write_catalogue_atomic') as write_mock:
         reloaded = catalogue()
         assert [b['title'] for b in reloaded] == ['Linear Algebra Live']
+        get_mock.assert_not_called()
+        write_mock.assert_not_called()
 
-    # Stale persisted catalogue continues serving during upstream SourceError outage.
+    # Stale persisted catalogue is served offline without calling upstream or writing.
     reset_state()
     old_time = time() - 100000
     os.utime(cat_path, (old_time, old_time))
     with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(cat_path)}), \
-            patch('providers.get', side_effect=SourceError(503)):
+            patch('providers.get') as get_mock, \
+            patch('providers._write_catalogue_atomic') as write_mock:
         stale = catalogue()
         assert [b['title'] for b in stale] == ['Linear Algebra Live']
+        get_mock.assert_not_called()
+        write_mock.assert_not_called()
+
+    # Atomic replacement with corrupt/unusable file keeps serving last good snapshot offline.
+    bad_replacement = Path(tmp) / 'corrupt.json'
+    for payload in ('{not json', '[]', '["not-a-dict"]', '[{}]'):
+        bad_replacement.write_text(payload, encoding='utf-8')
+        os.replace(bad_replacement, cat_path)
+        with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(cat_path)}), \
+                patch('providers.get') as get_mock, \
+                patch('providers._write_catalogue_atomic') as write_mock:
+            kept = catalogue()
+            assert [b['title'] for b in kept] == ['Linear Algebra Live']
+            get_mock.assert_not_called()
+            write_mock.assert_not_called()
+
+    # Missing file after a good load keeps serving last good snapshot offline.
+    missing_after_good = Path(tmp) / 'disappeared.json'
+    missing_after_good.write_text(json.dumps([make_stax_book(11, 'Saved Book')]), encoding='utf-8')
+    reset_state()
+    with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(missing_after_good)}), \
+            patch('providers.get') as get_mock:
+        assert [b['title'] for b in catalogue()] == ['Saved Book']
+        missing_after_good.unlink()
+        assert [b['title'] for b in catalogue()] == ['Saved Book']
+        get_mock.assert_not_called()
+
+    # Malformed entries in an otherwise valid snapshot do not break searches.
+    mixed_path = Path(tmp) / 'mixed.json'
+    mixed_path.write_text(json.dumps([
+        {'id': 1},
+        {'id': 2, 'title': 'Broken Meta', 'meta': None},
+        {'id': True, 'title': 'Bool Id', 'meta': {'locale': 'en', 'html_url': 'https://openstax.org/x'}},
+        dict(make_stax_book(12, 'Physics One'), authors='invalid', book_subjects=[None], digital_isbn_13=12345, publish_date=2021),
+    ]), encoding='utf-8')
+    reset_state()
+    with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(mixed_path)}), \
+            patch('providers.get') as get_mock:
+        found = openstax('Physics One', '', None, 5, None)
+        assert [r['title'] for r in found] == ['Physics One']
+        assert found[0]['authors'] == []
+        assert found[0]['genres'] == []
+        assert found[0]['publishedYear'] == ''
+        get_mock.assert_not_called()
+
+    # Cold start with missing or corrupt/unusable file raises SourceError(503) with no GET.
+    stax_client = create_app(['openstax'], False).test_client()
+    missing_path = Path(tmp) / 'never-created.json'
+    reset_state()
+    with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(missing_path)}), \
+            patch('providers.get') as get_mock:
+        try:
+            catalogue()
+        except SourceError as exc:
+            assert exc.status == 503
+        else:
+            raise AssertionError('expected SourceError(503)')
+        resp = stax_client.get('/openstax/search?query=Physics')
+        assert resp.status_code == 503
+        get_mock.assert_not_called()
+
+    unusable_path = Path(tmp) / 'unusable.json'
+    for payload in ('{not json', '[]', '["not-a-dict"]', '[{}]'):
+        unusable_path.write_text(payload, encoding='utf-8')
+        reset_state()
+        with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(unusable_path)}), \
+                patch('providers.get') as get_mock:
+            try:
+                catalogue()
+            except SourceError as exc:
+                assert exc.status == 503
+            else:
+                raise AssertionError('expected SourceError(503)')
+            get_mock.assert_not_called()
 
     # CLI --refresh-openstax skips when fresh, refreshes when stale or --force, uses env var.
     fresh_out = io.StringIO()
     with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(cat_path)}):
         now_ts = time()
+        cat_path.write_text(json.dumps([make_stax_book(9, 'Linear Algebra Live')]), encoding='utf-8')
         os.utime(cat_path, (now_ts, now_ts))
         with patch('providers.get', side_effect=AssertionError('should skip fresh file')), \
                 redirect_stdout(fresh_out):
@@ -359,15 +538,6 @@ with TemporaryDirectory() as tmp:
         with patch('providers.get', side_effect=SourceError(503)), redirect_stderr(err_out):
             assert server.main(['--refresh-openstax', str(cat_path), '--max-age', '86400']) == 1
         assert 'failed' in err_out.getvalue()
-
-    # Read-only directory: catalogue() still refreshes and serves in-memory cleanly.
-    reset_state()
-    ro_path = Path(tmp) / 'ro-dir' / 'openstax.json'
-    with patch.dict(os.environ, {'OPENSTAX_CATALOGUE': str(ro_path)}), \
-            patch('providers._write_catalogue_atomic', side_effect=PermissionError('read-only')), \
-            patch('providers.get', side_effect=paged_stax_get):
-        mem = catalogue()
-        assert [b['id'] for b in mem] == [1, 3]
 
     # Unset OPENSTAX_CATALOGUE falls back cleanly to in-memory cache.
     reset_state()

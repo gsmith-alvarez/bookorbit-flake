@@ -169,7 +169,7 @@ in
             Group = server.group;
             CacheDirectory = cache;
             CacheDirectoryMode = "0750";
-            ExecStart = "${lib.getExe metadata} --refresh-openstax";
+            ExecStart = "${lib.getExe metadata} --refresh-openstax --force";
             TimeoutStartSec = "5min";
             NoNewPrivileges = true;
             PrivateDevices = true;

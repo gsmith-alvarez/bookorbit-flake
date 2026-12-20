@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock
-from time import monotonic, time
+from time import monotonic
 from urllib.parse import quote, urlencode
 
 MIN_TIMEOUT = 0.05
@@ -282,14 +282,23 @@ def audio(query, author, isbn, limit, lookup, deadline=None):
     valid_ids = [hit['id'] for hit in hits[:3] if SLUG.fullmatch(hit['id'])]
     if not valid_ids:
         return []
+
+    def fetch_one(work_id):
+        try:
+            return _audio_work(work_id, deadline=deadline)
+        except SourceError as error:
+            return error
+
     if len(valid_ids) == 1:
-        works = [_audio_work(valid_ids[0], deadline=deadline)]
+        results = [_audio_work(valid_ids[0], deadline=deadline)]
     else:
-        with ThreadPoolExecutor(max_workers=min(3, len(valid_ids))) as pool:
-            works = list(pool.map(lambda work_id: _audio_work(work_id, deadline=deadline), valid_ids))
+        with ThreadPoolExecutor(max_workers=len(valid_ids)) as pool:
+            results = list(pool.map(fetch_one, valid_ids))
+        if all(isinstance(work, SourceError) for work in results):
+            raise results[0]
     matches = []
-    for work_id, work in zip(valid_ids, works):
-        if work and work.get('id') == work_id:
+    for work_id, work in zip(valid_ids, results):
+        if work and not isinstance(work, SourceError) and work.get('id') == work_id:
             matches.extend(recordings(work, recording_id, isbn))
         if len(matches) >= limit:
             break
@@ -411,19 +420,30 @@ _catalogue_sig = None
 _lock = Lock()
 
 
+def _valid_textbook(book):
+    if not isinstance(book, dict):
+        return False
+    meta = book.get('meta')
+    return (str(book.get('id')).isascii() and str(book.get('id')).isdigit()
+            and isinstance(book.get('title'), str) and book['title'].strip()
+            and isinstance(meta, dict) and isinstance(meta.get('locale'), str)
+            and isinstance(meta.get('html_url'), str))
+
+
 def _fetch_openstax(deadline=None):
     timeout = 30.0 if deadline is None else 5.0
     books = []
     for offset in range(0, 2000, 100):
         page = get('openstax.org', '/apps/cms/api/v2/pages/', timeout=timeout, deadline=deadline,
                    type='books.Book', fields=STAX_FIELDS, limit=100, offset=offset, order='id')
-        if not page or not page.get('items'):
+        items = page.get('items') if page else None
+        if not isinstance(items, list) or not items:
             raise SourceError()
         meta = page.get('meta')
         if not isinstance(meta, dict) or not isinstance(meta.get('total_count'), int):
             raise SourceError()
-        books.extend(b for b in page['items'] if b.get('book_state') == 'live')
-        if offset + len(page['items']) >= meta['total_count']:
+        books.extend(b for b in items if _valid_textbook(b) and b.get('book_state') == 'live')
+        if offset + len(items) >= meta['total_count']:
             break
     else:
         raise SourceError()
@@ -447,7 +467,6 @@ def _write_catalogue_atomic(target, books):
             os.fsync(tmp.fileno())
         os.replace(tmp_path, target)
         tmp_path = None
-        return target.stat()
     finally:
         if tmp_path is not None:
             with suppress(OSError):
@@ -457,9 +476,12 @@ def _write_catalogue_atomic(target, books):
 def _load_catalogue_file(target):
     with open(target, encoding='utf-8') as handle:
         data = json.load(handle)
-    if not isinstance(data, list) or not data or not all(isinstance(item, dict) for item in data):
+    if not isinstance(data, list):
         raise ValueError('Invalid OpenStax catalogue payload')
-    return data
+    valid = [item for item in data if _valid_textbook(item)]
+    if not valid:
+        raise ValueError('Invalid OpenStax catalogue payload')
+    return valid
 
 
 def refresh_openstax(target, *, deadline=None):
@@ -488,13 +510,17 @@ def catalogue(deadline=None):
                 if sig != _catalogue_sig:
                     try:
                         loaded = _load_catalogue_file(target)
-                    except (OSError, ValueError):
+                    except OSError:
                         pass
+                    except ValueError:
+                        # Do not parse the same corrupt snapshot on every search.
+                        _catalogue_sig = sig
                     else:
                         _catalogue = loaded
                         _catalogue_sig = sig
-                        age = max(0.0, time() - stat.st_mtime)
-                        _expires = monotonic() + max(0.0, STAX_TTL - age)
+            if _catalogue:
+                return _catalogue
+            raise SourceError(503)
         if _catalogue and monotonic() < _expires:
             return _catalogue
         try:
@@ -505,22 +531,34 @@ def catalogue(deadline=None):
             _expires = monotonic() + STAX_RETRY_DELAY
             return _catalogue
         _catalogue, _expires = books, monotonic() + STAX_TTL
-        if target is not None:
-            with suppress(OSError):
-                new_stat = _write_catalogue_atomic(target, books)
-                _catalogue_sig = (new_stat.st_mtime_ns, new_stat.st_size, new_stat.st_ino)
         return books
 
 
 def textbook(book, isbn):
-    code = edition([book.get(field) for field in ('digital_isbn_13', 'print_isbn_13', 'print_softcover_isbn_13', 'assignable_isbn_13')], isbn)
+    raw_isbns = [book.get(field) for field in ('digital_isbn_13', 'print_isbn_13', 'print_softcover_isbn_13', 'assignable_isbn_13')]
+    code = edition([v for v in raw_isbns if isinstance(v, str)], isbn)
     if isbn and not code:
         return None
-    date = book.get('publish_date') or ''
+    raw_date = book.get('publish_date')
+    date = raw_date if isinstance(raw_date, str) else ''
+    raw_authors = book.get('authors')
+    authors = [
+        a['value']['name']
+        for a in (raw_authors if isinstance(raw_authors, list) else [])
+        if isinstance(a, dict) and a.get('type') == 'author'
+        and isinstance(a.get('value'), dict) and isinstance(a['value'].get('name'), str)
+        and a['value']['name']
+    ]
+    raw_subjects = book.get('book_subjects')
+    genres = [
+        s['subject_name']
+        for s in (raw_subjects if isinstance(raw_subjects, list) else [])
+        if isinstance(s, dict) and isinstance(s.get('subject_name'), str) and s['subject_name']
+    ]
     return dict(providerId=f"{book['id']}:{code or ''}", mediaType='book', title=book['title'],
-                authors=[a['value']['name'] for a in book.get('authors') or [] if a['type'] == 'author' and a['value'].get('name')],
-                publisher='OpenStax', isbn13=code, genres=[s['subject_name'] for s in book.get('book_subjects') or []],
-                languageCode=book['meta']['locale'], publishedYear=date[:4], publishedDate=date, url=book['meta']['html_url'])
+                authors=authors, publisher='OpenStax', isbn13=code, genres=genres,
+                languageCode=book['meta']['locale'], publishedYear=date[:4], publishedDate=date,
+                url=book['meta']['html_url'])
 
 
 def openstax(query, author, isbn, limit, lookup, deadline=None):
