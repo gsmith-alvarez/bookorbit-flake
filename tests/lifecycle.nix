@@ -1,9 +1,4 @@
-{
-  pkgs,
-  nixpkgs,
-  self,
-  system,
-}:
+{ pkgs, self }:
 let
   readingListPkg = pkgs.runCommand "reading-list" { } ''
     install -Dm444 ${./catalogue.mjs} "$out/index.mjs"

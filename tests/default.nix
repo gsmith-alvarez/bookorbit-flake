@@ -31,12 +31,7 @@
       ;
   };
   lifecycle = import ./lifecycle.nix {
-    inherit
-      pkgs
-      nixpkgs
-      self
-      system
-      ;
+    inherit pkgs self;
   };
   tools = import ./tools.nix {
     inherit pkgs tools;

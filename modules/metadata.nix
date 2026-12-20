@@ -47,9 +47,8 @@ let
     ++ lib.optional cfg.crossref.openAlex "--openalex"
     ++ sources
   );
-  mergedFieldRules = (
-    (if cfg.fieldRulesFile != null then lib.importJSON cfg.fieldRulesFile else { }) // cfg.fieldRules
-  );
+  mergedFieldRules =
+    (if cfg.fieldRulesFile != null then lib.importJSON cfg.fieldRulesFile else { }) // cfg.fieldRules;
 in
 {
   options.services.bookorbit.metadataProviders = {

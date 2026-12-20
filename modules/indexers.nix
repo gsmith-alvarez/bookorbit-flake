@@ -100,11 +100,9 @@ let
       meta = bundledCatalog.${slug};
     in
     {
-      name = meta.name;
+      inherit (meta) name base_url settings;
       adapter_type = slug;
-      base_url = meta.base_url;
       enabled = true;
-      settings = meta.settings;
     }
   ) enabled;
   extraItems = lib.concatLists (

@@ -35,7 +35,7 @@ let
     };
     automation = {
       mode = if automationActive then policy.mode else "unmanaged";
-      librivoxTier = policy.librivoxTier;
+      inherit (policy) librivoxTier;
       librivoxEnabled = cfg.plugins.librivox.enable;
       settings = if automationActive then settings else { };
     };

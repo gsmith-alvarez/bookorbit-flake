@@ -134,7 +134,7 @@ let
   metaService = host.config.systemd.services.bookorbit-metadata;
   openstaxService = host.config.systemd.services.bookorbit-openstax;
   openstaxTimer = host.config.systemd.timers.bookorbit-openstax;
-  preStart = boService.preStart;
+  inherit (boService) preStart;
   connectionsExec = host.config.systemd.services.bookorbit-connections.serviceConfig.ExecStart;
   countOccurrences = needle: haystack: lib.length (lib.splitString needle haystack) - 1;
   bindPaths = lib.concatStringsSep "\n" boService.serviceConfig.BindReadOnlyPaths;
