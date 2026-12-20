@@ -119,7 +119,13 @@ def create_app(api, store, root):
             total = sum(f['size'] for f in files)
             if request.method == 'DELETE':
                 if state not in ('cancelled', 'ready'):
-                    batch = api.get(f'{BATCHES}/{batch_id}')
+                    try:
+                        batch = api.get(f'{BATCHES}/{batch_id}')
+                    except Problem as exc:
+                        if state == 'pending' and exc.upstream_status == 404:
+                            store.mark(identifier, 'cancelled')
+                            return '', 204
+                        raise
                     for path in cancellations(batch, batch_id, candidate, allow_subset=True):
                         api.send('DELETE', path)
                     store.mark(identifier, 'cancelled')
@@ -127,21 +133,36 @@ def create_app(api, store, root):
             if state == 'cancelled':
                 abort(409)
             received = total
+            batch_state = state
             if state != 'ready':
-                if fresh:
+                def submit_batch():
                     response = submit(api, batch_id, candidate)
+                    store.mark(identifier, 'submitted')
                     if response.get('failures'):
                         raise Problem('Incomplete batch', 409)
-                    batch = response['batch']
+                    return response['batch']
+
+                if fresh:
+                    batch = submit_batch()
+                elif state == 'pending':
+                    try:
+                        batch = api.get(f'{BATCHES}/{batch_id}')
+                    except Problem as exc:
+                        if exc.upstream_status != 404:
+                            raise
+                        batch = submit_batch()
+                    else:
+                        store.mark(identifier, 'submitted')
                 else:
                     batch = api.get(f'{BATCHES}/{batch_id}')
-                state, received = check_batch(batch, batch_id, candidate)
-                if state == 'ready':
+                batch_state, received = check_batch(batch, batch_id, candidate)
+                if batch_state == 'ready':
                     for entry in candidate['files']:
                         with open_file(root, batch_id, entry):
                             pass
-                    store.mark(identifier, state)
-            return dict(state=state, received=received, total=total, files=files if state == 'ready' else [])
+                    store.mark(identifier, 'ready')
+            return dict(state=batch_state, received=received, total=total,
+                        files=files if batch_state == 'ready' else [])
 
     @app.get('/jobs/<identifier>/files/<int:index>')
     def content(identifier, index):

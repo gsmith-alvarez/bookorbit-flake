@@ -109,16 +109,23 @@ def search(api, query, medium):
                            'responseLimit': 100, 'fileLimit': 3000, 'filterResponses': True})
     # The idle timeout resets on each response. Stop only our own search
     # at the wall-clock limit; slskd persists files after the final state.
+    complete = False
     for elapsed in range(1, 16):
         time.sleep(1)
-        result = api.get(f'/searches/{sid}?includeResponses=true')
-        if result['isComplete']:
+        if not complete:
+            result = api.get(f'/searches/{sid}?includeResponses=false')
+            if not result['isComplete']:
+                if elapsed == 12:
+                    api.send('PUT', f'/searches/{sid}')
+                continue
             if 'errored' in result['state'].lower():
                 raise Problem('slskd could not complete the search.', 502)
-            if result['responses'] or not result['responseCount']:
-                return candidates(result['responses'], medium)
-        elif elapsed == 12:
-            api.send('PUT', f'/searches/{sid}')
+            if not result.get('responseCount'):
+                return []
+            complete = True
+        responses = api.get(f'/searches/{sid}/responses')
+        if responses:
+            return candidates(responses, medium)
     raise Problem('slskd did not finalize search results in time.', 504)
 
 

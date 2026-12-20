@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from waitress import create_server
 from api import Api, Problem
-from slskd import candidates, cancellations
+from slskd import BATCHES, candidates, cancellations
 from worker import Store, create_app
 
 
@@ -78,3 +78,132 @@ with TemporaryDirectory() as tmp:
     finally:
         server.close()
     assert (directory / names[0]).read_bytes() == b'one'
+
+    def job_state(identifier):
+        with sqlite3.connect(store.path) as db:
+            return db.execute('SELECT state FROM jobs WHERE id=?', (identifier,)).fetchone()[0]
+
+    def batch_snapshot(batch_id, state='InProgress', received=0, tid=None):
+        tid = tid or str(uuid4())
+        return dict(
+            id=batch_id, username='reader', options=dict(destination='bookorbit/' + batch_id),
+            transfers=[dict(id=tid if idx == 0 else str(uuid4()), username='reader',
+                            filename=f['filename'], batchId=batch_id, size=f['size'],
+                            bytesTransferred=f['size'] if state == 'Completed, Succeeded' else received,
+                            state=state) for idx, f in enumerate(item['files'])],
+        )
+
+    class FakeSlskd:
+        def __init__(self, on_get=None, on_post=None, on_delete=None):
+            self.calls = []
+            self.on_get = on_get
+            self.on_post = on_post
+            self.on_delete = on_delete
+
+        def get(self, path):
+            self.calls.append(('GET', path))
+            if self.on_get is None:
+                raise AssertionError(f'unexpected GET {path}')
+            return self.on_get(path)
+
+        def post(self, path, data):
+            self.calls.append(('POST', path))
+            if self.on_post is None:
+                raise AssertionError(f'unexpected POST {path}')
+            return self.on_post(path, data)
+
+        def send(self, method, path):
+            self.calls.append((method, path))
+            if method == 'DELETE' and self.on_delete is not None:
+                return self.on_delete(path)
+            raise AssertionError(f'unexpected {method} {path}')
+
+    # Re-seed selection for crash-recovery regression tests.
+    store.remember([item])
+
+    # (a1) Crash before slskd received submit: GET 404 -> POST submits once -> submitted -> ready on GET.
+    job_a = sha256(f'11:{guid}'.encode()).hexdigest()
+    _, batch_a, _, state_a = store.job(job_a, guid)
+    assert state_a == 'pending'
+    dir_a = root / batch_a
+    dir_a.mkdir()
+    for name, data in zip(names, [b'one', b'two']):
+        (dir_a / name).write_bytes(data)
+    fake_a = FakeSlskd(
+        on_get=lambda p: (_ for _ in ()).throw(Problem('missing', 502, upstream_status=404)),
+        on_post=lambda p, d: {'batch': batch_snapshot(batch_a), 'failures': []},
+    )
+    client_a = create_app(fake_a, store, root).test_client()
+    res = client_a.post(f'/jobs/{job_a}', json={'guid': guid})
+    assert res.status_code == 200 and res.get_json()['state'] == 'downloading'
+    assert fake_a.calls == [('GET', f'{BATCHES}/{batch_a}'), ('POST', BATCHES)]
+    assert job_state(job_a) == 'submitted'
+    fake_a.calls.clear()
+    fake_a.on_get = lambda p: batch_snapshot(batch_a, state='Completed, Succeeded')
+    res = client_a.get(f'/jobs/{job_a}')
+    assert res.status_code == 200 and res.get_json()['state'] == 'ready'
+    assert fake_a.calls == [('GET', f'{BATCHES}/{batch_a}')]
+    assert job_state(job_a) == 'ready'
+
+    # (a2) Resume unsubmitted pending job via GET: GET 404 -> submits once and marks submitted.
+    job_a2 = sha256(f'12:{guid}'.encode()).hexdigest()
+    _, batch_a2, _, state_a2 = store.job(job_a2, guid)
+    assert state_a2 == 'pending'
+    fake_a2 = FakeSlskd(
+        on_get=lambda p: (_ for _ in ()).throw(Problem('missing', 502, upstream_status=404)),
+        on_post=lambda p, d: {'batch': batch_snapshot(batch_a2), 'failures': []},
+    )
+    client_a2 = create_app(fake_a2, store, root).test_client()
+    res = client_a2.get(f'/jobs/{job_a2}')
+    assert res.status_code == 200 and res.get_json()['state'] == 'downloading'
+    assert fake_a2.calls == [('GET', f'{BATCHES}/{batch_a2}'), ('POST', BATCHES)]
+    assert job_state(job_a2) == 'submitted'
+
+    # (b) Crash after slskd created batch before local state updated: GET 200 -> no duplicate POST.
+    job_b = sha256(f'13:{guid}'.encode()).hexdigest()
+    _, batch_b, _, state_b = store.job(job_b, guid)
+    assert state_b == 'pending'
+    fake_b = FakeSlskd(on_get=lambda p: batch_snapshot(batch_b))
+    client_b = create_app(fake_b, store, root).test_client()
+    res = client_b.post(f'/jobs/{job_b}', json={'guid': guid})
+    assert res.status_code == 200 and res.get_json()['state'] == 'downloading'
+    assert fake_b.calls == [('GET', f'{BATCHES}/{batch_b}')]
+    assert job_state(job_b) == 'submitted'
+
+    # (c) DELETE on unsubmitted pending job: GET 404 -> 204 cancelled.
+    job_c = sha256(f'14:{guid}'.encode()).hexdigest()
+    _, batch_c, _, state_c = store.job(job_c, guid)
+    assert state_c == 'pending'
+    fake_c = FakeSlskd(on_get=lambda p: (_ for _ in ()).throw(Problem('missing', 502, upstream_status=404)))
+    client_c = create_app(fake_c, store, root).test_client()
+    assert client_c.delete(f'/jobs/{job_c}').status_code == 204
+    assert fake_c.calls == [('GET', f'{BATCHES}/{batch_c}')]
+    assert job_state(job_c) == 'cancelled'
+    assert client_c.get(f'/jobs/{job_c}').status_code == 409
+
+    # (d) Non-404 error on pending job propagates 502 without re-submitting or cancelling.
+    job_d = sha256(f'15:{guid}'.encode()).hexdigest()
+    _, batch_d, _, state_d = store.job(job_d, guid)
+    assert state_d == 'pending'
+    fake_d = FakeSlskd(on_get=lambda p: (_ for _ in ()).throw(Problem('boom', 502, upstream_status=500)))
+    client_d = create_app(fake_d, store, root).test_client()
+    assert client_d.post(f'/jobs/{job_d}', json={'guid': guid}).status_code == 502
+    assert client_d.delete(f'/jobs/{job_d}').status_code == 502
+    assert fake_d.calls == [('GET', f'{BATCHES}/{batch_d}'), ('GET', f'{BATCHES}/{batch_d}')]
+    assert job_state(job_d) == 'pending'
+
+    # (e) DELETE on pending job that exists in slskd cancels its transfers and marks cancelled.
+    tid_e = str(uuid4())
+    job_e = sha256(f'16:{guid}'.encode()).hexdigest()
+    _, batch_e, _, state_e = store.job(job_e, guid)
+    assert state_e == 'pending'
+    snap_e = batch_snapshot(batch_e, state='Queued', tid=tid_e)
+    snap_e['transfers'][1]['state'] = 'Completed, Succeeded'
+    fake_e = FakeSlskd(on_get=lambda p: snap_e, on_delete=lambda p: None)
+    client_e = create_app(fake_e, store, root).test_client()
+    assert client_e.delete(f'/jobs/{job_e}').status_code == 204
+    assert fake_e.calls == [
+        ('GET', f'{BATCHES}/{batch_e}'),
+        ('DELETE', f'/transfers/downloads/reader/{tid_e}?remove=false'),
+    ]
+    assert job_state(job_e) == 'cancelled'
