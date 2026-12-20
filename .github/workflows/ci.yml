@@ -18,7 +18,26 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - run: nix flake check --no-write-lock-file --print-build-logs
+        with:
+          extra_nix_config: |
+            extra-substituters = https://github.com/gsmith-alvarez/bookorbit-flake/releases/download/nix-cache
+            extra-trusted-public-keys = bookorbit-flake-1:5DZ3YIQIUl893PgY4RM6B88bBdHPMulfFNuRmk4PnZ4=
+            fallback = true
+            connect-timeout = 10
+      - name: Run checks
+        run: |
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            nix flake check --no-write-lock-file --print-build-logs
+          elif [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+            nix flake check --no-write-lock-file --print-build-logs
+          else
+            echo "::notice::/dev/kvm unavailable; running non-VM checks (integration, module, tools) and skipping lifecycle VM test."
+            nix build --no-link --print-build-logs \
+              .#checks.x86_64-linux.integration \
+              .#checks.x86_64-linux.module \
+              .#checks.x86_64-linux.tools
+          fi
       - run: nix build --no-link .#cache
 
   publish:
@@ -33,7 +52,26 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - run: nix flake check --no-write-lock-file --print-build-logs
+        with:
+          extra_nix_config: |
+            extra-substituters = https://github.com/gsmith-alvarez/bookorbit-flake/releases/download/nix-cache
+            extra-trusted-public-keys = bookorbit-flake-1:5DZ3YIQIUl893PgY4RM6B88bBdHPMulfFNuRmk4PnZ4=
+            fallback = true
+            connect-timeout = 10
+      - name: Run checks
+        run: |
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            nix flake check --no-write-lock-file --print-build-logs
+          elif [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+            nix flake check --no-write-lock-file --print-build-logs
+          else
+            echo "::notice::/dev/kvm unavailable; running non-VM checks (integration, module, tools) and skipping lifecycle VM test."
+            nix build --no-link --print-build-logs \
+              .#checks.x86_64-linux.integration \
+              .#checks.x86_64-linux.module \
+              .#checks.x86_64-linux.tools
+          fi
       - id: build
         run: |
           root=$(nix build --no-link --print-out-paths .#cache)

@@ -1,5 +1,7 @@
 """Refresh nixpkgs, the BookOrbit recipe and stable releases with Python 3 and Nix flakes."""
 
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -10,6 +12,11 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 PINS = ROOT / "pkgs/pins.json"
 LOCK = ROOT / "flake.lock"
+SENTINEL_HASH = "sha256-" + base64.b64encode(b"\x00" * 32).decode("ascii")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+HASH_MISMATCH_RE = re.compile(
+    r"(?im)\b(?:got|actual)\s*:\s*(sha256-[^\s'\"`,;)\]]+)"
+)
 
 
 def get_json(url):
@@ -70,16 +77,87 @@ def update_fallback(app, native):
     return False
 
 
-def pnpm_hash():
+def strip_ansi(text):
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def extract_log_messages(stderr):
+    structured = []
+    plain = []
+    for line in stderr.splitlines():
+        if line.startswith("@nix "):
+            try:
+                payload = json.loads(line[5:])
+            except json.JSONDecodeError:
+                plain.append(strip_ansi(line))
+                continue
+            if isinstance(payload, dict) and payload.get("action") == "msg":
+                msg = payload.get("msg")
+                if isinstance(msg, str):
+                    structured.append(strip_ansi(msg))
+        else:
+            plain.append(strip_ansi(line))
+    return structured, plain
+
+
+def validate_sri_sha256(candidate, sentinel=SENTINEL_HASH):
+    if not isinstance(candidate, str) or not candidate.startswith("sha256-"):
+        raise ValueError(f"Invalid SRI sha256 prefix: {candidate!r}")
+    digest_b64 = candidate.removeprefix("sha256-")
+    try:
+        raw = base64.b64decode(digest_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 in SRI sha256 hash: {candidate!r}") from exc
+    if len(raw) != 32:
+        raise ValueError(
+            f"Decoded SRI sha256 hash must be 32 bytes, got {len(raw)}: {candidate!r}"
+        )
+    if base64.b64encode(raw).decode("ascii") != digest_b64:
+        raise ValueError(f"Non-canonical base64 in SRI sha256 hash: {candidate!r}")
+    if candidate == sentinel or raw == b"\x00" * 32:
+        raise ValueError(f"Rejected dummy sentinel hash: {candidate!r}")
+    return candidate
+
+
+def parse_pnpm_hash(stderr, sentinel=SENTINEL_HASH):
+    structured, plain = extract_log_messages(stderr)
+    matches = HASH_MISMATCH_RE.findall("\n".join(structured))
+    if not matches:
+        matches = HASH_MISMATCH_RE.findall("\n".join(plain))
+    if not matches:
+        raise ValueError("Could not find SRI sha256 hash after got:/actual:")
+    validated = [validate_sri_sha256(candidate, sentinel=sentinel) for candidate in matches]
+    unique = list(dict.fromkeys(validated))
+    if len(unique) != 1:
+        raise ValueError(f"Ambiguous SRI sha256 hashes found: {unique}")
+    return unique[0]
+
+
+def pnpm_hash(cwd=ROOT):
     # Build only the candidate's fixed-output fetcher, in pure flake evaluation.
     result = subprocess.run(
-        ["nix", "build", "--no-link", ".#bookorbit.pnpmDeps"], cwd=ROOT,
-        stderr=subprocess.PIPE, text=True,
+        ["nix", "build", "--no-link", "--log-format", "internal-json", ".#bookorbit.pnpmDeps"],
+        cwd=cwd,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    mismatch = re.search(r"specified:\s+sha256-A{43}=\s+got:\s+(sha256-[A-Za-z0-9+/]{43}=)", result.stderr)
-    if result.returncode == 0 or not mismatch:
-        raise SystemExit(f"Could not determine pnpm hash:\n{result.stderr}")
-    return mismatch[1]
+    if result.returncode == 0:
+        raise SystemExit(f"Expected hash mismatch when probing pnpmDeps:\n{result.stderr}")
+    try:
+        return parse_pnpm_hash(result.stderr)
+    except ValueError as exc:
+        raise SystemExit(f"Could not determine pnpm hash ({exc}):\n{result.stderr}") from exc
+
+
+def verify_pnpm_deps(cwd=ROOT):
+    result = subprocess.run(
+        ["nix", "build", "--no-link", ".#bookorbit.pnpmDeps"],
+        cwd=cwd,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"Computed pnpmHash failed verification:\n{result.stderr}")
 
 
 def update_app(app):
@@ -142,6 +220,8 @@ def main():
             app["pnpmHash"] = ""
             PINS.write_text(json.dumps(pins, indent=2) + "\n")
             app["pnpmHash"] = pnpm_hash()
+            PINS.write_text(json.dumps(pins, indent=2) + "\n")
+            verify_pnpm_deps()
         pins_text, lock_text = json.dumps(pins, indent=2) + "\n", updated_lock
     finally:
         if PINS.read_text() != pins_text:
