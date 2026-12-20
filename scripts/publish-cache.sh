@@ -77,8 +77,11 @@ shopt -u nullglob
 upload "${nar_archives[@]}"
 # 2. Upload new .narinfo files and nix-cache-info.
 upload "${narinfos[@]}" "$assets/nix-cache-info"
-# 3. Verify signed substitutes before updating manifest or deleting anything.
-nix store verify --store "$url" --trusted-public-keys "$public" --sigs-needed 1 "${paths[@]}"
+# 3. Verify signed substitutes with a clean cache so pre-upload 404s never stick.
+mkdir -p "$work/verify-cache"
+XDG_CACHE_HOME="$work/verify-cache" nix store verify \
+  --option narinfo-cache-negative-ttl 0 \
+  --store "$url" --trusted-public-keys "$public" --sigs-needed 1 "${paths[@]}"
 # 4. Update cache-generations.json and compute safe deletion order.
 python3 "$script_dir/cache_retention.py" \
   "${prior_args[@]}" \

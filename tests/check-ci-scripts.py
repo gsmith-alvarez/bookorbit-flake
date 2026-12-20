@@ -473,6 +473,7 @@ URL: nar/new.nar.zst
 EOF
     ;;
   "store verify")
+    echo "verify-xdg=$XDG_CACHE_HOME" >> "{log_file}"
     exit {verify_exit}
     ;;
   *)
@@ -513,9 +514,11 @@ esac
             for stub in (nix_stub, gh_stub):
                 stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
 
+            caller_xdg = str(d / "caller-cache")
             env = os.environ.copy()
             env.update({
                 "PATH": f"{bin_dir}:{env['PATH']}",
+                "XDG_CACHE_HOME": caller_xdg,
                 "NIX_SIGNING_KEY": "fake-secret-key",
                 "GITHUB_REPOSITORY": "gsmith-alvarez/bookorbit-flake",
                 "GITHUB_SHA": "newsha",
@@ -528,16 +531,16 @@ esac
                 text=True,
             )
             calls = log_file.read_text().splitlines() if log_file.exists() else []
-            return res, calls
+            return res, calls, caller_xdg
 
     def test_aborts_before_manifest_or_deletion_if_verify_fails(self):
-        res, calls = self._run_stubbed_publish(verify_exit=1)
+        res, calls, _ = self._run_stubbed_publish(verify_exit=1)
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse(any("cache-generations.json" in c and "upload" in c for c in calls), calls)
         self.assertFalse(any("delete-asset" in c for c in calls), calls)
 
     def test_enforces_strict_upload_verify_manifest_delete_order(self):
-        res, calls = self._run_stubbed_publish(verify_exit=0)
+        res, calls, caller_xdg = self._run_stubbed_publish(verify_exit=0)
         self.assertEqual(res.returncode, 0, res.stderr)
         nar_upload = next(i for i, c in enumerate(calls) if "release upload nix-cache" in c and "new.nar.zst" in c)
         meta_upload = next(
@@ -545,6 +548,10 @@ esac
             if "release upload nix-cache" in c and "narinfo" in c
         )
         verify_idx = next(i for i, c in enumerate(calls) if c.startswith("nix store verify"))
+        self.assertIn("--option narinfo-cache-negative-ttl 0", calls[verify_idx])
+        verify_xdg = next(c.removeprefix("verify-xdg=") for c in calls if c.startswith("verify-xdg="))
+        self.assertTrue(verify_xdg)
+        self.assertNotEqual(verify_xdg, caller_xdg)
         manifest_idx = next(
             i for i, c in enumerate(calls)
             if "release upload nix-cache" in c and "cache-generations.json" in c and "--clobber" in c
@@ -558,7 +565,7 @@ esac
         self.assertLess(del_narinfo, del_nar)
 
     def test_initial_release_uploads_nix_cache_info_with_narinfo_after_nar(self):
-        res, calls = self._run_stubbed_publish(verify_exit=0, existing=[])
+        res, calls, _ = self._run_stubbed_publish(verify_exit=0, existing=[])
         self.assertEqual(res.returncode, 0, res.stderr)
         nar_upload = next(i for i, c in enumerate(calls) if "release upload nix-cache" in c and "new.nar.zst" in c)
         meta_upload = next(
