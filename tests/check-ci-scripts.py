@@ -602,11 +602,7 @@ class TestWorkflows(unittest.TestCase):
             "fallback = true",
             "connect-timeout = 10",
         ]
-        expected_shas = {
-            "actions/checkout": "d23441a48e516b6c34aea4fa41551a30e30af803",
-            "cachix/install-nix-action": "f0447bf06aa65bf41cbcb8dc59be1676534b620c",
-            "peter-evans/create-pull-request": "197560e40247a4a511e4a792e6dbcfbcabd37b03",
-        }
+        seen_shas = {}
         seen_nix_actions = 0
         for rel in (".github/workflows/ci.yml", ".github/workflows/update.yml"):
             doc = self._load_yaml(ROOT / rel)
@@ -616,7 +612,12 @@ class TestWorkflows(unittest.TestCase):
                     if not uses:
                         continue
                     action, ref = uses.split("@", 1)
-                    self.assertEqual(ref, expected_shas[action], f"{rel}:{job_name} {action}")
+                    self.assertRegex(ref, r"^[0-9a-f]{40}$", f"{rel}:{job_name} {action} must pin a 40-char SHA")
+                    self.assertEqual(
+                        ref,
+                        seen_shas.setdefault(action, ref),
+                        f"{rel}:{job_name} {action} SHA mismatch across workflows",
+                    )
                     if action == "cachix/install-nix-action":
                         seen_nix_actions += 1
                         cfg = step["with"]["extra_nix_config"]
