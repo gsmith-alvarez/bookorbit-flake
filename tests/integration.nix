@@ -8,15 +8,6 @@
 }:
 let
   postgres = pkgs.postgresql_17.withPackages (ps: [ ps.pgvector ]);
-  ciSrc = pkgs.lib.fileset.toSource {
-    root = ../.;
-    fileset = pkgs.lib.fileset.unions [
-      ../.github
-      ../cache-public-key
-      ../scripts
-      ../tests/check-ci-scripts.py
-    ];
-  };
   installPlugins = pkgs.lib.concatMapAttrsStringSep "\n" (slug: plugin: ''
     mkdir -p "$APP_DATA_PATH/plugins/indexers/${slug}"
     ln -s ${plugin}/index.mjs "$APP_DATA_PATH/plugins/indexers/${slug}/index.mjs"
@@ -28,7 +19,6 @@ pkgs.runCommand "bookorbit-integration"
       pkgs.nodejs_24
       pkgs.ffmpeg-headless
       pkgs.jq
-      pkgs.yq-go
       pkgs.python3
       postgres
     ];
@@ -39,11 +29,7 @@ pkgs.runCommand "bookorbit-integration"
     PYTHONPATH=${../metadata} ${python}/bin/python3 ${./check-metadata.py}
     node --check ${../soulseek/static/app.js}
     PYTHONPATH=${../soulseek} ${python}/bin/python3 ${./check-slskd.py}
-    # Copy CI test fixture tree so stub scripts use the sandbox bash path instead of /usr/bin/env.
-    cp -r ${ciSrc} "$TMPDIR/ci-check"
-    chmod -R u+w "$TMPDIR/ci-check"
-    sed -i "s|#!/usr/bin/env bash|#!$(command -v bash)|g" "$TMPDIR/ci-check/tests/check-ci-scripts.py"
-    ${pkgs.python3}/bin/python3 "$TMPDIR/ci-check/tests/check-ci-scripts.py" -v
+    PYTHONPATH=${../scripts} ${pkgs.python3}/bin/python3 ${./check-ci-scripts.py} -v
 
     # Ensure the native Soulseek worker never stages companion web assets.
     worker_script=${soulseek.worker}/bin/bookorbit-soulseek-worker

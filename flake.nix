@@ -20,11 +20,9 @@
             metadata
             ;
         };
-        cache = ./modules/cache.nix;
       };
       packages.${system} = packages.outputs // {
         default = packages.bookorbit;
-        cache = pkgs.linkFarm "bookorbit-cache" packages.outputs;
       };
       checks.${system} = import ./tests {
         inherit

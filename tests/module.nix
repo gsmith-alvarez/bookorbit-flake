@@ -21,7 +21,6 @@ let
   host = lib.nixosSystem {
     modules = [
       self.nixosModules.default
-      self.nixosModules.cache
       {
         nixpkgs.hostPlatform = system;
         # SABnzbd uses unrar. This exception is local to the test host.
